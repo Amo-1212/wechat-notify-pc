@@ -1,4 +1,4 @@
-# WeChatNotify 微信消息提醒通知 ![WeChatNotify 通知效果](res/frame4.png)
+# ![WeChatNotify 通知效果](res/frame3.png) WeChatNotify 微信消息提醒通知
 
 ![WeChatNotify 通知效果](/通知风格.png)
 
