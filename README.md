@@ -1,9 +1,16 @@
 # WeChatNotify 微信消息提醒通知
 
 ![WeChatNotify 通知效果](res/frame1.png)
+![WeChatNotify 通知效果](通知效果.png)
+
 
 只读微信会话列表的桌面通知工具：来消息弹卡片，点卡片直接跳到对应会话。  
 不注入微信、不改客户端、不联网。
+
+## 工作原理
+微信自己不发 Windows 通知。
+它的主窗口是 Qt 的 QWindowIcon，会话列表每一行是mmui::ChatSessionCell，
+经 UI Automation 能读到：会话名、[N条] 未读数、最新消息摘要、消息免打扰。
 
 ## 已知限制
 
@@ -18,6 +25,7 @@
 4. 鼠标停在任意设置项上 1 秒出说明；设置改完即存，不用重启。
 
 ## 设置逐项说明（按面板顺序）
+![WeChatNotify 通知效果](设置页.png)
 
 ### 一、样式（第 1 个入口）
 
