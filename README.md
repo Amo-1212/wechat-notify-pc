@@ -1,6 +1,7 @@
 # WeChatNotify 微信消息提醒通知
 
 ![WeChatNotify 通知效果](res/frame1.png)
+
 ![WeChatNotify 通知效果](/通知风格.png)
 
 
