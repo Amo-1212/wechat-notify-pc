@@ -1493,6 +1493,15 @@ void WeChatSource::Wake()
         SetEvent(wake_);
 }
 
+void WeChatSource::WakeForPanel()
+{
+    // 不置 wakePending_：那是「闪烁秒读」，会走抢读路径并按正常规则出卡。
+    // 这里只让读取线程醒来读一轮、更新快照，标记过期后恢复静默。
+    panelFetchUntil_.store(GetTickCount64() + 2000);
+    if (wake_)
+        SetEvent(wake_);
+}
+
 // 只保留列表前 N 行（“消息获取对话数”）。
 void CapRows(std::vector<std::pair<std::wstring, WeChatRow>>& rows, int maxRows)
 {
@@ -1622,10 +1631,15 @@ void WeChatSource::Run()
         int totalUnread = 0;
         bool anyReading = false;
         // 定时读取的间隔与开关（规则页「消息获取」卡里设）。
-        // 关掉后不再按间隔读会话列表，只有事件唤醒（任务栏闪烁秒读）那一轮才读。
+        // 关掉后不再按间隔读会话列表，只有事件唤醒（任务栏闪烁秒读）那一轮才读；
+        // 另有面板取数临时唤醒（WakeForPanel，2 秒有效），只更新快照不出卡。
         const bool pollOn = pollEnabled_.load();
-        const DWORD pollWait = pollOn ? DWORD(std::clamp(pollSeconds_.load(), 1, 60) * 1000) : 60000;
+        const bool panelFetch = GetTickCount64() < panelFetchUntil_.load();
+        const DWORD pollWait = (pollOn || panelFetch)
+            ? DWORD(std::clamp(pollSeconds_.load(), 1, 60) * 1000) : 60000;
         DWORD nextWait = pollWait;
+        if (panelFetch)
+            nextWait = std::min<DWORD>(nextWait, 1500);
         int maxState = 0;
 
         for (const auto& [pid, program] : procs) {
@@ -1634,8 +1648,8 @@ void WeChatSource::Run()
             maxState = std::max(maxState, inst.state);
 
             // 定时读取已关：只跟踪状态，不做 UIA 读取，也不产生新消息。
-            // 事件唤醒（闪烁秒读）那一轮照读不误。
-            if (!pollOn && !flashWake) {
+            // 事件唤醒（闪烁秒读）与面板取数那一轮照读不误。
+            if (!pollOn && !flashWake && !panelFetch) {
                 totalUnread += inst.unread;
                 continue;
             }
@@ -1823,7 +1837,8 @@ void WeChatSource::Run()
             for (Notice& ev : DiffWeChatRows(rows, inst.baseline, blockOfficial_, inst.states, true,
                                              inst.baseline ? false : notifyExisting_.load(), notifyMuted_.load(),
                                              allowSummaryOnly, atMeOn, atMeNames, notifyRedPacket_.load())) {
-                if (!ev.rose || !postCards_)
+                // 面板取数那一轮只更新状态和快照，不弹卡（否则翻面板会把未读消息弹出来）。
+                if (!ev.rose || !postCards_ || panelFetch)
                     continue;
                 // 来源页「显示通知」勾选没勾的进程：识别照常、状态照常对齐，只是不弹卡。
                 if (!ProcNotifyEnabled(inst.exe, pid))

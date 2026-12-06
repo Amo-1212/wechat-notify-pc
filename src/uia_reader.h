@@ -77,6 +77,9 @@ public:
     // 会在微信里真滚动，读完滚回顶部；期间 Run 暂停读取，避免把滚进来的未读当成新消息。
     std::vector<std::wstring> ScanAllChats(int maxRows);
     void Wake();
+    // 设置面板取数专用唤醒：关掉定时读取（poll_enabled=0）时，面板候选列表靠它拿到
+    // 最新快照。标记 2 秒有效；这一轮照常读列表并 Publish，但不产生通知卡片。
+    void WakeForPanel();
     bool Reading() const { return reading_; }
     // 该 pid 最近 30 秒内读到过会话列表。Flash 兜底按实例判断：双开时一个实例正常、
     // 另一个读不到，读不到的那个窗口闪烁仍能出通用卡片；全局 reading 做不到这一点。
@@ -105,6 +108,7 @@ private:
     std::atomic<int> pollSeconds_{2};   // 定时读取间隔（秒）
     std::atomic<bool> pollEnabled_{true}; // 定时读取开关
     std::atomic<bool> wakePending_{false};
+    std::atomic<ULONGLONG> panelFetchUntil_{0}; // 面板取数临时唤醒的到期时刻（GetTickCount64）
     std::atomic<bool> scanning_{false}; // 设置面板正在滚动全量扫描：Run 让路
     HANDLE wake_ = nullptr;
     void* thread_ = nullptr;

@@ -138,7 +138,6 @@ struct Config {
     bool flashGrab = false;     // 1 = 收到任务栏闪烁立即抢读（聊天窗开着时抢在微信清零未读之前），默认关
     bool pollEnabled = true;    // poll_enabled：1 = 定时读微信会话列表；0 = 只留闪烁秒读
     int pollSeconds = 2;        // poll_seconds：定时读取间隔（秒，1–60）
-    bool avatarAutoLoad = false; // avatar_auto_load：1 = 头像页滑动微信列表时自动收集会话
     std::vector<std::wstring> muteChats;  // 指定不显示通知的会话（按会话名匹配）
     std::vector<std::wstring> watchChats; // 超关注名单：会话名/发送者名整名相等才提醒（可破静音；破不了不显示名单），不是白名单
     std::vector<std::wstring> watchKeywords; // watch_keywords：消息内容关键词（摘要包含即提醒，配合 super_remind / mute_kw_notify）
@@ -328,7 +327,6 @@ Config LoadConfig()
     cfg.flashGrab = ReadInt(text, L"flash_grab", 0) != 0;
     cfg.pollEnabled = ReadInt(text, L"poll_enabled", 1) != 0;
     cfg.pollSeconds = std::clamp(ReadInt(text, L"poll_seconds", cfg.pollSeconds), 1, 60);
-    cfg.avatarAutoLoad = ReadInt(text, L"avatar_auto_load", 0) != 0;
     cfg.myNames = wcn::SplitChatNames(ReadStr(text, L"my_names"));
     cfg.muteChats = wcn::SplitChatNames(ReadStr(text, L"mute_chats"));
     cfg.watchChats = wcn::SplitChatNames(ReadStr(text, L"watch_chats"));
@@ -676,7 +674,6 @@ void SaveConfig(const Config& cfg)
     text = Upsert(text, L"flash_grab", cfg.flashGrab ? L"1" : L"0");
     text = Upsert(text, L"poll_enabled", cfg.pollEnabled ? L"1" : L"0");
     text = Upsert(text, L"poll_seconds", std::to_wstring(cfg.pollSeconds));
-    text = Upsert(text, L"avatar_auto_load", cfg.avatarAutoLoad ? L"1" : L"0");
     text = Upsert(text, L"my_names", wcn::JoinChatNames(cfg.myNames));
     text = Upsert(text, L"mute_chats", wcn::JoinChatNames(cfg.muteChats));
     text = Upsert(text, L"watch_chats", wcn::JoinChatNames(cfg.watchChats));
@@ -1771,7 +1768,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         current.pollEnabled = cfg.pollEnabled;
         current.pollSeconds = cfg.pollSeconds;
         current.flashGrab = cfg.flashGrab;
-        current.avatarAutoLoad = cfg.avatarAutoLoad;
         current.pauseOnHover = cfg.pauseOnHover;
         current.blockOfficial = cfg.blockOfficial;
         current.readyCard = cfg.readyCard;
@@ -1832,7 +1828,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 cfg.pollEnabled = v.pollEnabled;
                 cfg.pollSeconds = v.pollSeconds;
                 cfg.flashGrab = v.flashGrab;
-                cfg.avatarAutoLoad = v.avatarAutoLoad;
                 cfg.pauseOnHover = v.pauseOnHover;
                 cfg.blockOfficial = v.blockOfficial;
                 cfg.readyCard = v.readyCard;
@@ -1904,12 +1899,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     int(cfg.notifyRedPacket), cfg.myNames.size(), int(cfg.watchOnly));
             },
             previewNotice,
-            // 「不显示的会话」页的候选列表：取读取线程最近一次读到的会话
+            // 头像页 / 名单页的候选列表：取读取线程最近一次读到的会话。
+            // 面板每次取数都临时唤醒读取线程（2 秒有效、只更新快照不出卡），
+            // 这样关掉定时读取时，在微信里滑列表也能自动累积新会话。
             [&]() {
                 std::vector<std::wstring> names;
-                if (reader)
+                if (reader) {
+                    reader->WakeForPanel();
                     for (const wcn::ChatItem& item : reader->Snapshot())
                         names.push_back(item.name);
+                }
                 return names;
             },
             // 「刷新」：微信只向 UIA 暴露窗口里看得见的会话，在后台滚动列表扫一遍拿全

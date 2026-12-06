@@ -119,9 +119,9 @@ enum Hit {
     kCardsField,
     kPollSeconds,  // 规则页「消息获取」卡：列表获取间隔（秒）
     kCorner0,                     // 之后 6 个：卡片位置（右右下/右上/左下/左上/中上/中下）
-    kTog0 = kCorner0 + 6,         // 之后 18 个：开关槽位（设置页 3/@我；更多设置选项页 9/13/14 通知显示内容 +
-                                  //          10 个提醒范围 + 3 个新增：定时读取/闪烁秒读/头像页滑动加载）
-    kMuteNav = kTog0 + 18,        // 设置页底部：进入「不显示的会话」
+    kTog0 = kCorner0 + 6,         // 之后 17 个：开关槽位（设置页 3/@我；设置页 9/13/14 通知显示内容 +
+                                  //          10 个提醒范围 + 2 个新增：定时读取/闪烁秒读）
+    kMuteNav = kTog0 + 17,        // 设置页底部：进入「不显示的会话」
     kWatchNav,                    // 设置页：进入「关注的会话」
     kAvatarNav,                   // 设置页：进入「会话头像」
     kMuteField,                   // 「不显示的会话」页：关键词输入框
@@ -398,7 +398,7 @@ struct HelpTip {
 constexpr int kRangeIdx[5] = {5, 6, 7, 8, 11};
 constexpr int kNotiRange[5] = {1, 2, 10, 0, 4};
 // 「消息获取」卡的两个开关 + 头像页的滑动加载开关
-constexpr int kTogPoll = 15, kTogFlash = 16, kTogAvatarLoad = 17;
+constexpr int kTogPoll = 15, kTogFlash = 16;
 
 const HelpTip* HelpFor(int hit, int mode = -1)
 {
@@ -579,10 +579,6 @@ const HelpTip* HelpFor(int hit, int mode = -1)
                                   L"任务栏里微信图标闪烁时，\n"
                                   L"立刻抢读一次会话列表。\n"
                                   L"抢在微信把未读清零之前读到消息。"};
-    static const HelpTip tipAvatarLoad{L"滑动微信列表时自动加载",
-                                       L"打开后，你在微信里手动上下滑动\n"
-                                       L"会话列表，滑到的会话会自动收进\n"
-                                       L"下面的列表，不用再点「重新读列表」。"};
     static const HelpTip tipSrcDetect{L"识别微信",
                                       L"列出当前有窗口的微信实例，\n"
                                       L"没登记的自动补一条默认条目。\n"
@@ -617,12 +613,12 @@ const HelpTip* HelpFor(int hit, int mode = -1)
                                       L"点通知卡片时直接弹出这个会话\n"
                                       L"的独立聊天窗口（双击会话的效果）。"};
 
-    static const HelpTip* const kTogs[18] = {
+    static const HelpTip* const kTogs[17] = {
         &tipPauseHover, &tipDndSystem,   &tipDndFullscreen, &tipAtMe,
         &tipOfficial,   &tipReadyCard,   &tipExisting,      &tipMuted,
         &tipFocused,    &tipShowDetail,  &tipAtMeDnd,       &tipRedPacket,
         nullptr,        &tipShowAvatar,  &tipShowContent,   &tipPoll,
-        &tipFlash,      &tipAvatarLoad};
+        &tipFlash};
 
     if (hit == kSliderRadius)
         return &tipRadius;
@@ -646,7 +642,7 @@ const HelpTip* HelpFor(int hit, int mode = -1)
         return &tipOpenIndep;
     if (hit == kPollSeconds)
         return &tipPollSecs;
-    if (hit >= kTog0 && hit < kTog0 + 18)
+    if (hit >= kTog0 && hit < kTog0 + 17)
         return kTogs[hit - kTog0];
     if (hit >= kMuteRow0 && hit < kMuteRow0 + MuteRowsOf(mode))
         return &tipRowsList;
@@ -938,8 +934,7 @@ struct Panel {
     D2D1_RECT_F rRangeCard{};             // 通知页「提醒范围」卡（从规则页搬来的 5 项）
     D2D1_RECT_F rOpenCard{};              // 规则页「点击通知时」卡（第 1 行：跳转会话 / 独立窗口）
     D2D1_RECT_F rOpenSeg[2]{};            // 「点击通知时」的两个选项按钮
-    D2D1_RECT_F rAvatarAuto{};            // 头像页：滑动微信列表时自动加载 的开关
-    std::vector<std::wstring> avatarSeen_; // 头像页「滑动加载」模式下攒下来的会话名
+    std::vector<std::wstring> chatSeen_;  // 微信会话累积（头像页/名单页共用：滑到哪就记到哪）
     D2D1_RECT_F rSearchBtn{};             // 名单页 / 头像页：搜索按钮
     std::wstring listSearch_;              // 名单页当前搜索词（过滤名单列表）
     std::wstring avatarSearch_;            // 头像页当前搜索词（过滤会话列表）
@@ -1483,12 +1478,8 @@ void Panel::Layout()
         // 卡 1：说明；卡 2：关键词搜索（输入框 + 搜索按钮，搜索时按名称过滤下方会话列表）；
         // 列表：撑到灰字上方 8；底部：头像文件夹 + 一键抓取 + 一键清空
         const float top = 68;
-        // 说明卡 142 高：4 行说明（+8/+26/+44/+62）+ 滑动加载开关行（+84）+ 状态提示两行（+106/+124）
-        rAvatarNote = D2D1::RectF(cardX, top, cardX + cardW, top + 142);
-        // 说明卡第 5 行：滑动微信列表时自动加载（手动滑微信 → 会话自动进列表）
-        rTog[kTogAvatarLoad] = D2D1::RectF(cardX + cardW - 16 - kTogW, top + 84, cardX + cardW - 16,
-                                            top + 84 + kTogH);
-        rAvatarAuto = rTog[kTogAvatarLoad];
+        // 说明卡 122 高：4 行说明（+8/+26/+44/+62）+ 状态提示两行（+84/+102）
+        rAvatarNote = D2D1::RectF(cardX, top, cardX + cardW, top + 122);
         // 搜索行放在说明卡下面（页面第 2 行）
         const float searchTop = rAvatarNote.bottom + 8;
         const float searchH = 40;
@@ -1825,25 +1816,19 @@ void Panel::ReloadChats()
 void Panel::ReloadChatsImpl()
 {
     std::vector<std::wstring> list;
+    // 微信会话累积：滑到哪就记到哪（头像页 / 名单页共用）。读取线程每轮只给可见的 rows 行，
+    // 这里按先后顺序去重攒起来，列表随滑动越来越长；不再用 rows 截断。
+    auto accumulate = [&](const std::vector<std::wstring>& incoming) {
+        for (const std::wstring& c : incoming)
+            if (std::ranges::none_of(chatSeen_, [&](const std::wstring& s) { return _wcsicmp(s.c_str(), c.c_str()) == 0; }))
+                chatSeen_.push_back(c);
+    };
     // 「会话头像」页：先列已绑定的会话（方便改图和解除），再列微信当前会话。
     // 微信关了 / 读不到时也要能操作已绑定的那些，所以不看 list 是否为空。
     if (mode == kAvatars) {
         if (chats)
-            list = chats();
-        if (st.avatarAutoLoad) {
-            // 「滑动微信列表时自动加载」：微信里手动上下滑会话列表时，读取线程会把滑到的
-            // 那几行读出来，这里把它们攒起来（去重、保持先后顺序），列表就会越滑越长。
-            for (const std::wstring& c : list)
-                if (std::ranges::none_of(avatarSeen_, [&](const std::wstring& s) { return _wcsicmp(s.c_str(), c.c_str()) == 0; }))
-                    avatarSeen_.push_back(c);
-            std::vector<std::wstring> merged = avatarSeen_;
-            for (const std::wstring& c : list)
-                if (std::ranges::none_of(merged, [&](const std::wstring& m) { return _wcsicmp(m.c_str(), c.c_str()) == 0; }))
-                    merged.push_back(c);
-            if (st.rows > 0 && merged.size() > size_t(st.rows))
-                merged.resize(size_t(st.rows));
-            list = std::move(merged);
-        }
+            accumulate(chats());
+        list = chatSeen_;
         std::vector<MuteRow> next;
         for (const auto& [name, path] : st.avatars)
             if (std::ranges::none_of(list, [&](const std::wstring& c) { return _wcsicmp(c.c_str(), name.c_str()) == 0; }))
@@ -1893,18 +1878,12 @@ void Panel::ReloadChatsImpl()
         }
         return;
     }
+    // 名单页：快照 + 「刷新」滚动扫描结果一起累积，列表随微信滑动自动加长（不受 rows 截断）
     if (chats)
-        list = chats();
-    if (!scanned_.empty()) {
-        // 滚动扫描拿到的完整列表排前面（含窗口外的会话），再把快照里的新会话补进来
-        std::vector<std::wstring> merged = scanned_;
-        for (const std::wstring& c : list)
-            if (std::ranges::none_of(merged, [&](const std::wstring& m) { return _wcsicmp(m.c_str(), c.c_str()) == 0; }))
-                merged.push_back(c);
-        if (st.rows > 0 && merged.size() > size_t(st.rows))
-            merged.resize(size_t(st.rows)); // 面板上填的行数就是上限
-        list = std::move(merged);
-    }
+        accumulate(chats());
+    if (!scanned_.empty())
+        accumulate(scanned_);
+    list = chatSeen_;
 
     std::vector<MuteRow> next;
     for (const std::wstring& entry : List()) {
@@ -2572,8 +2551,6 @@ int Panel::HitTest(float x, float y) const
             return kSearch;
         if (InRect(rKwBox, x, y))
             return kMuteField;
-        if (InRect(rTog[kTogAvatarLoad], x, y))
-            return kTog0 + kTogAvatarLoad;
         if (InRect(rAvatarOpen, x, y))
             return kAvatarOpenDir;
         if (InRect(rAvatarAll, x, y))
@@ -2749,8 +2726,6 @@ int Panel::HitTestHelp(float x, float y) const
 {
     if (mode == kAvatars) {
         // 头像页只有「滑动微信列表时自动加载」这一项有说明，其余行点下去就是选图或选中
-        if (InRect(rTog[kTogAvatarLoad], x, y))
-            return kTog0 + kTogAvatarLoad;
         return kNone;
     }
     if (mode == kSources) {
@@ -2876,7 +2851,7 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
         const int i = std::clamp(hit - kMuteRow0, 0, int(rMuteRow.size()) - 1);
         return rMuteRow[size_t(i)];
     }
-    if (hit >= kTog0 && hit < kTog0 + 18)
+    if (hit >= kTog0 && hit < kTog0 + 17)
         return rTog[hit - kTog0];
     if (hit == kOpenLocate || hit == kOpenIndep)
         return rOpenSeg[hit == kOpenIndep];
@@ -3456,17 +3431,6 @@ void Panel::Paint()
              text.Get());
         Text(L"图片可直接拖到行上建议从头像文件夹内选择", cardX + 16, rAvatarNote.top + 62, cardW - 32, 18,
              fSmall.Get(), sub.Get());
-        // 说明卡第 5 行：滑动微信列表时自动加载（手动滑微信 → 滑到的会话自动进下方列表）
-        Text(L"滑动微信列表时自动加载", cardX + 16, rAvatarNote.top + 83, cardW - 32 - kTogW - 8, 18,
-             fSmall.Get(), sub.Get());
-        {
-            ComPtr<ID2D1SolidColorBrush> offA;
-            rt->CreateSolidColorBrush(dark ? D2D1::ColorF(0x4A / 255.0f, 0x4A / 255.0f, 0x4A / 255.0f)
-                                           : D2D1::ColorF(0xC9 / 255.0f, 0xC9 / 255.0f, 0xC9 / 255.0f),
-                                      offA.GetAddressOf());
-            DrawToggle(rTog[kTogAvatarLoad].left, (rTog[kTogAvatarLoad].top + rTog[kTogAvatarLoad].bottom) / 2,
-                       st.avatarAutoLoad, p, offA.Get());
-        }
         // 卡 2：关键词搜索（输入框 + 搜索按钮）：搜到的会话会过滤下方列表
         if (rKwCard.bottom > rKwCard.top) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(rKwCard, 8, 8), card.Get());
@@ -3506,9 +3470,9 @@ void Panel::Paint()
                     line1 = tip.substr(0, pos + 1);
                     line2 = tip.substr(pos + 1);
                 }
-                Text(line1.c_str(), cardX + 16, rAvatarNote.top + 106, cardW - 32, 18, fSmall.Get(), tipBrush.Get());
+                Text(line1.c_str(), cardX + 16, rAvatarNote.top + 84, cardW - 32, 18, fSmall.Get(), tipBrush.Get());
                 if (!line2.empty())
-                    Text(line2.c_str(), cardX + 16, rAvatarNote.top + 124, cardW - 32, 18, fSmall.Get(),
+                    Text(line2.c_str(), cardX + 16, rAvatarNote.top + 102, cardW - 32, 18, fSmall.Get(),
                          tipBrush.Get());
             }
         }
@@ -3714,8 +3678,8 @@ void Panel::Paint()
                 float left = rMuteRow[i].left + 10;
                 if (row.keyword && mode != kProcs) {
                     // 关键词行：一个小标签 + 文字 + 右侧 ×
-                    // 标签文字按页区分：超关注匹配的是会话名 →「会话」；内容页匹配消息正文 →「内容」
-                    const wchar_t* tagText = mode == kWatched ? L"会话" : mode == kContent ? L"内容" : L"关键词";
+                    // 标签文字按页区分：超关注 / 不显示匹配的都是会话名 →「会话」；内容页匹配消息正文 →「内容」
+                    const wchar_t* tagText = mode == kContent ? L"内容" : L"会话";
                     const D2D1_RECT_F tag = D2D1::RectF(left, (rMuteRow[i].top + rMuteRow[i].bottom) / 2 - 8, left + 44,
                                                         (rMuteRow[i].top + rMuteRow[i].bottom) / 2 + 8);
                     rt->FillRoundedRectangle(D2D1::RoundedRect(tag, 4, 4), ctrlBg.Get());
@@ -4615,7 +4579,7 @@ void Panel::OnMouseMove(int px, int py)
                       hit == kAvatarOpenDir || hit == kAvatarGrabAll || hit == kAvatarClear ||
                       hit == kOpenLocate || hit == kOpenIndep ||
                       (hit >= kRowCard && hit <= kRowCustom) || (hit >= kSegLight && hit <= kSegAdaptive) ||
-                      (hit >= kCorner0 && hit < kCorner0 + 6) || (hit >= kTog0 && hit < kTog0 + 18) ||
+                      (hit >= kCorner0 && hit < kCorner0 + 6) || (hit >= kTog0 && hit < kTog0 + 17) ||
                       (hit >= kSliderRadius && hit <= kSliderWidth) ||
                       (hit >= kMuteRow0 && hit < kMuteRow0 + int(rMuteRow.size()));
     if (hand)
@@ -5138,15 +5102,6 @@ void Panel::OnUp(int px, int py)
         st.flashGrab = !st.flashGrab;
         Log(L"panel: 闪烁秒读 = %d", int(st.flashGrab));
         if (changed) changed(st);
-        break;
-    case kTog0 + kTogAvatarLoad:
-        st.avatarAutoLoad = !st.avatarAutoLoad;
-        if (!st.avatarAutoLoad)
-            avatarSeen_.clear(); // 关掉就把攒下来的会话清掉，列表回到当前可见的那些
-        Log(L"panel: 滑动微信列表时自动加载 = %d", int(st.avatarAutoLoad));
-        if (changed) changed(st);
-        ReloadChats();
-        InvalidateRect(hwnd, nullptr, FALSE);
         break;
     case kWatchOnly:
         if (mode == kContent) {
@@ -5937,10 +5892,24 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == 1) {
             self->caretOn = !self->caretOn;
             InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wParam == 2 && self->mode == kAvatars) {
-            self->ReloadChats();
-        } else if (wParam == 2 && (self->mode == kMuted || self->mode == kWatched)) {
-            self->ReloadChats(); // 名单页 / 头像页：微信列表会变，定期对齐
+        } else if (wParam == 2) {
+            // 搜索词跟随输入框自动更新：打字即过滤、删空即恢复，不用再点「搜索」。
+            // 「搜索」按钮仍保留，点一下可立即刷新（不等这个 1.2s 定时）。
+            if (self->edit_) {
+                wchar_t buf[128]{};
+                GetWindowTextW(self->edit_, buf, int(std::size(buf)));
+                const std::wstring kw = Trim(buf);
+                if (self->mode == kMuted || self->mode == kWatched) {
+                    if (kw != self->listSearch_) {
+                        self->listSearch_ = kw;
+                        self->muteScroll = 0;
+                    }
+                } else if (self->mode == kAvatars && kw != self->avatarSearch_) {
+                    self->avatarSearch_ = kw;
+                }
+            }
+            if (self->mode == kAvatars || self->mode == kMuted || self->mode == kWatched)
+                self->ReloadChats(); // 名单页 / 头像页：微信列表会变，定期对齐
         } else if (wParam == 3) {
             // 点「刷新」之后的快读：读取线程要一两秒才把新快照放出来，多抓几次
             if (self->mode == kMuted || self->mode == kWatched)

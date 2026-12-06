@@ -88,8 +88,6 @@ struct AppSettings {
     bool pollEnabled = true;  // poll_enabled：关闭后不再定时读列表（只剩闪烁秒读这条即时通道）
     int pollSeconds = 2;      // poll_seconds：定时读取间隔（秒，1–60）
     bool flashGrab = false;    // flash_grab：任务栏图标闪烁时立刻抢读一轮
-    // 头像页：手动滑动微信会话列表时，把滑到的会话自动收集到列表里
-    bool avatarAutoLoad = false;
 
     // 勿扰模式：系统进入专注/勿扰、或前台有全屏应用时不弹卡片
     bool dndSystem = false;     // dnd_system
