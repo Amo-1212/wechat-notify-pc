@@ -996,10 +996,12 @@ void ToastHost::Relayout()
 
     const bool left = options_.corner == 0 || options_.corner == 3;
     const bool centerX = options_.corner == 4 || options_.corner == 5; // 中上/中下：水平居中
-    // 自定义位置（custom_pos）：最新卡顶边贴用户拖测试卡设定的 customX/customY，
-    // 从下方往上弹入、旧卡往上叠（用户 2026-12-05 要求，与底部角落的手感一致）。
+    // 自定义位置（custom_pos）：最新卡顶边贴用户拖测试卡设定的 customX/customY。
+    // 锚点在工作区下半 → 从下往上弹入、旧卡往上叠；在上半 → 从上往下弹入、旧卡往下叠
+    // （用户 2026-12-06 要求，弹入与堆叠方向一起翻）。
     // 没拖过（customX/customY 全 0）时先按 corner 锚点走，拖完才有自己的位置。
     const bool custom = options_.customPos && (options_.customX != 0 || options_.customY != 0);
+    const bool customDown = custom && options_.customY < (work.top + work.bottom) / 2;
     const bool top = custom || options_.corner == 0 || options_.corner == 2 || options_.corner == 4;
     // 最新的卡片贴屏幕边（或自定义锚点），旧卡片依次向外叠；每张用自己的尺寸（Win11 / Mac 可同屏共存）。
     int y = custom ? options_.customY : (top ? work.top + margin : work.bottom - margin);
@@ -1021,13 +1023,17 @@ void ToastHost::Relayout()
             item.blurTried = false;
         }
         if (!item.placed) {
-            // 新卡片从下方 12px 滑入（仅顶部角落从上方滑入；自定义位置一律往上弹）。
-            item.y = item.yTarget + (top && !custom ? -12.0f : 12.0f) * scale_;
+            // 新卡片从展开方向的反侧 12px 滑入：上半屏自定义/顶部角落从上方，其余从下方。
+            const bool fromAbove = (top && !custom) || customDown;
+            item.y = item.yTarget + (fromAbove ? -12.0f : 12.0f) * scale_;
             item.placed = true;
         }
-        if (custom)
-            y -= cardH + gap; // 旧卡往锚点上方叠
-        else
+        if (custom) {
+            if (customDown)
+                y += cardH + gap; // 旧卡往锚点下方叠
+            else
+                y -= cardH + gap; // 旧卡往锚点上方叠
+        } else
             y += top ? cardH + gap : -gap;
     }
 }
