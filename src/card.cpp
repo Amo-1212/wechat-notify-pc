@@ -1,0 +1,1809 @@
+#include "card.h"
+
+#include "log.h"
+#include "resource.h"
+#include "uia_reader.h"
+
+#include <windows.h>
+#include <windowsx.h>
+
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace wcn {
+
+namespace {
+
+constexpr wchar_t kCardClass[] = L"WcnCard";
+constexpr wchar_t kEngineClass[] = L"WcnEngine";
+
+// 尺寸单位：DIP。实际像素 = DIP * DPI 缩放。
+// kShadow / kShadowMac 是投影留白：窗口比卡片四周各大一截，投影画在这块留白里。
+// 留白必须 ≥ 投影最外层扩张（层数 × growStep + 向下偏移 3），否则投影会被窗口边缘切平：
+//   普通卡片 14 × 1.1 + 3 = 18.4 → 20；
+//   胶囊     5  × 1.1 + 3 =  8.5 → 10。
+constexpr float kW = 364, kH = 120, kRadius = 8, kShadow = 20, kGap = 8, kMargin = 16, kPad = 16;
+// Mac 风格：宽度与卡片一致，高度按旧比例缩小；背景复用卡片配色，四角用连续曲率圆角。
+constexpr float kWm = 360, kHm = 68, kRadiusMac = 25, kShadowMac = 10, kGapMac = kGap;
+
+DWORD GetDpi()
+{
+    DPI_AWARENESS_CONTEXT ctx = GetThreadDpiAwarenessContext();
+    const UINT dpi = GetDpiForSystem();
+    (void)ctx;
+    return dpi ? dpi : 96;
+}
+
+bool SystemUsesDark()
+{
+    DWORD light = 1, size = sizeof(light);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
+                     RRF_RT_REG_DWORD, nullptr, &light, &size) == ERROR_SUCCESS)
+        return light == 0;
+    return true;
+}
+
+// 连续曲率圆角（squircle / iOS 平滑圆角）：每角两段三次贝塞尔，直边到曲线的曲率为 0。
+// 参数按 Figma corner smoothing 60%（iOS 预设）的近似实现。
+ComPtr<ID2D1PathGeometry> MakeSmoothRectGeometry(ID2D1Factory* factory, const D2D1_RECT_F& rect, float radius)
+{
+    if (!factory || radius <= 0)
+        return nullptr;
+    const float w = rect.right - rect.left, h = rect.bottom - rect.top;
+    radius = std::min(radius, std::min(w, h) / 2.8f); // 过渡区各占 1.4r，避免上下两角重叠
+
+    constexpr float smooth = 0.4f; // 80 高卡片放不下 60% 平滑的过渡区，取 40% 兼顾"曲率连续"与直边
+    const float c = 0.2929f * radius;
+    const float b = float(1.5 * std::pow(2.0 * c * c, 1.5) / (c * radius));
+    const float a = radius * (1.0f + smooth) - c - c - b;
+    const float ab = a + b, cb = c + b, abc = a + b + c, abcc = a + b + c + c;
+
+    ComPtr<ID2D1PathGeometry> geo;
+    HRESULT hr = factory->CreatePathGeometry(geo.GetAddressOf());
+    if (FAILED(hr)) {
+        Log(L"card: CreatePathGeometry 失败 0x%08X", unsigned(hr));
+        return nullptr;
+    }
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = geo->Open(sink.GetAddressOf());
+    if (FAILED(hr)) {
+        Log(L"card: GeometrySink Open 失败 0x%08X", unsigned(hr));
+        return nullptr;
+    }
+
+    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+    float x = rect.left, y = rect.top;
+    // 关键：先把跟踪点移到起笔位置，否则后面所有相对坐标都会少算 abcc（上边会跑到卡片外面）。
+    y += abcc;
+    sink->BeginFigure(D2D1::Point2F(x, y), D2D1_FIGURE_BEGIN_FILLED);
+    auto bez = [&](float dx1, float dy1, float dx2, float dy2, float dx3, float dy3) {
+        sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(x + dx1, y + dy1), D2D1::Point2F(x + dx2, y + dy2),
+                                            D2D1::Point2F(x + dx3, y + dy3)));
+        x += dx3;
+        y += dy3;
+    };
+    auto line = [&](float x2, float y2) {
+        sink->AddLine(D2D1::Point2F(x2, y2));
+        x = x2;
+        y = y2;
+    };
+
+    // 左上
+    bez(0, -a, 0, -ab, c, -abc);
+    bez(c, -c, cb, -c, abc, -c);
+    line(rect.right - abcc, y);
+    // 右上
+    bez(a, 0, ab, 0, abc, c);
+    bez(c, c, c, cb, c, abc);
+    line(x, rect.bottom - abcc);
+    // 右下
+    bez(0, a, 0, ab, -c, abc);
+    bez(-c, c, -cb, c, -abc, c);
+    line(rect.left + abcc, y);
+    // 左下
+    bez(-a, 0, -ab, 0, -abc, -c);
+    bez(-c, -c, -c, -cb, -c, -abc);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    hr = sink->Close();
+    if (FAILED(hr))
+        Log(L"card: GeometrySink Close 失败 0x%08X", unsigned(hr));
+    return geo;
+}
+
+// 圆角矩形覆盖率（0–1，边缘 1px 羽化），用于把截屏背景裁成卡片的形状。
+inline float RoundedCoverage(float px, float py, const D2D1_RECT_F& r, float radius)
+{
+    if (px < r.left || px > r.right || py < r.top || py > r.bottom)
+        return 0.0f;
+    const float cx = std::clamp(px, r.left + radius, r.right - radius);
+    const float cy = std::clamp(py, r.top + radius, r.bottom - radius);
+    const float dx = px - cx, dy = py - cy;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    return std::clamp(radius + 0.5f - d, 0.0f, 1.0f);
+}
+
+// 桌面快照的只读视图（像素 BGRA、自上而下，和 BitBlt 出来的 DIB 一致）
+struct DeskShot {
+    const unsigned char* px = nullptr;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool valid() const { return px && w > 0 && h > 0; }
+};
+
+// 「模糊」滑块：从桌面快照里裁出卡片背后那块做方框模糊，再按圆角裁好当背景。
+// 快照只在屏幕上没有卡片时截（见 ToastHost::Show），所以不会把卡片自己拍进去。
+// 截图范围比卡片四周各多一圈（pad）：方框模糊在边界只能重复采样边缘像素，
+// 不补这一圈，模糊值大时四周就会出现被拉长的色带。
+ComPtr<ID2D1Bitmap> CaptureBackdrop(ID2D1DCRenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h,
+                                    int blurPx, const D2D1_RECT_F& card, float radius)
+{
+    ComPtr<ID2D1Bitmap> out;
+    if (!rt || !desk.valid() || w <= 0 || h <= 0 || blurPx <= 0)
+        return out;
+
+    const int r = std::clamp(blurPx, 1, 200);
+    const int pad = std::min(2 * r, 260);
+    // 取样区域比卡片四周各多 pad，并裁到快照范围内
+    const int ax = std::max(x - pad, desk.x), ay = std::max(y - pad, desk.y);
+    const int bx = std::min(x + w + pad, desk.x + desk.w), by = std::min(y + h + pad, desk.y + desk.h);
+    if (bx - ax < w || by - ay < h) // 快照里装不下整张卡片（贴边/多屏错位），这次就不做模糊
+        return out;
+    const int bw = bx - ax, bh = by - ay; // 实际取样尺寸
+    const int offx = x - ax, offy = y - ay; // 卡片在取样里的左上角
+
+    {
+        std::vector<unsigned char> src(size_t(bw) * bh * 4), dst(src.size());
+        for (int row = 0; row < bh; ++row) {
+            const unsigned char* s = desk.px + (size_t(ay - desk.y + row) * size_t(desk.w) + size_t(ax - desk.x)) * 4;
+            std::memcpy(src.data() + size_t(row) * bw * 4, s, size_t(bw) * 4);
+        }
+
+        for (int pass = 0; pass < 3; ++pass) {
+            const int win = 2 * r + 1;
+            for (int row = 0; row < bh; ++row) { // 横向
+                for (int c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int i = -r; i <= r; ++i)
+                        sum += src[(size_t(row) * bw + std::clamp(i, 0, bw - 1)) * 4 + c];
+                    for (int i = 0; i < bw; ++i) {
+                        dst[(size_t(row) * bw + i) * 4 + c] = (unsigned char)(sum / win);
+                        sum += src[(size_t(row) * bw + std::clamp(i + r + 1, 0, bw - 1)) * 4 + c] -
+                               src[(size_t(row) * bw + std::clamp(i - r, 0, bw - 1)) * 4 + c];
+                    }
+                }
+            }
+            std::memcpy(src.data(), dst.data(), src.size());
+            for (int col = 0; col < bw; ++col) { // 纵向
+                for (int c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int i = -r; i <= r; ++i)
+                        sum += src[(size_t(std::clamp(i, 0, bh - 1)) * bw + col) * 4 + c];
+                    for (int row = 0; row < bh; ++row) {
+                        dst[(size_t(row) * bw + col) * 4 + c] = (unsigned char)(sum / win);
+                        sum += src[(size_t(std::clamp(row + r + 1, 0, bh - 1)) * bw + col) * 4 + c] -
+                               src[(size_t(std::clamp(row - r, 0, bh - 1)) * bw + col) * 4 + c];
+                    }
+                }
+            }
+            std::memcpy(src.data(), dst.data(), src.size());
+        }
+
+        // 把卡片那块抠出来，做圆角遮罩 + 预乘
+        std::vector<unsigned char> fin(size_t(w) * h * 4);
+        for (int row = 0; row < h; ++row) {
+            const unsigned char* srow = src.data() + (size_t(offy + row) * bw + offx) * 4;
+            unsigned char* drow = fin.data() + size_t(row) * w * 4;
+            std::memcpy(drow, srow, size_t(w) * 4);
+        }
+        for (int row = 0; row < h; ++row) {
+            for (int col = 0; col < w; ++col) {
+                unsigned char* p4 = fin.data() + (size_t(row) * w + col) * 4;
+                // 这里必须用页面内坐标：fin 已经从截图里按 offx/offy 裁成整页大小，
+                // 而 card 也是页面坐标系（shadow..shadow+卡片宽）。早先用的是屏幕绝对坐标
+                // （x + col），永远落在 card 外面，遮罩把 alpha 全算成 0，模糊底图等于没有。
+                const float a = RoundedCoverage(float(col) + 0.5f, float(row) + 0.5f, card, radius);
+                const unsigned char av = (unsigned char)std::lround(a * 255.0f);
+                for (int c = 0; c < 3; ++c)
+                    p4[c] = (unsigned char)(p4[c] * av / 255);
+                p4[3] = av;
+            }
+        }
+
+        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        rt->CreateBitmap(D2D1::SizeU(UINT(w), UINT(h)), fin.data(), UINT(w) * 4, props, out.GetAddressOf());
+    }
+    return out;
+}
+
+// 阴影滑块（0–100%）→ 投影强度系数：30% 即出厂强度 1.0，上限 2.0 免得糊成一片。
+inline float ShadowBoost(int shadow)
+{
+    return std::min(2.0f, float(std::clamp(shadow, 0, 100)) / 30.0f);
+}
+
+// 卡片背景：投影 + 浅/深两套配色 + 描边。普通卡片和 Mac 风格共用，保证背景完全一致。
+void DrawCardBackground(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& card, float radius, bool dark, float s,
+                        float bgAlpha, bool smooth = false, float shadowBoost = 1.0f)
+{
+    ComPtr<ID2D1SolidColorBrush> brush;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush.GetAddressOf());
+
+    // shadowBoost <= 0 表示不画投影（阴影滑块拉到 0）。
+    if (brush && shadowBoost > 0.0f) {
+        const int layers = smooth ? 5 : 14;      // Mac 阴影更紧凑，窗口留白可收窄
+        const float growStep = 1.1f;
+        for (int i = layers; i >= 1; --i) {
+            const float grow = float(i) * growStep * s;
+            const float alpha = (dark ? 0.030f : 0.022f) * (1.0f - float(i) / float(layers + 2)) * shadowBoost;
+            brush->SetColor(D2D1::ColorF(0, 0, 0, alpha));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(card.left - grow, card.top - grow + 3 * s, card.right + grow, card.bottom + grow + 3 * s),
+                                  radius + grow * 0.6f, radius + grow * 0.6f),
+                brush.Get());
+        }
+    }
+
+    // 浅色统一用 #FC→#F2 的灰白渐变：卡片在纯白背景上也有明确边界。
+    // 之前 Mac 单独用 1.0→0xFA 的“纯白”，顶部 20px 和白色桌面完全同色，看起来像凭空多了一块白。
+    const D2D1_COLOR_F top = dark ? D2D1::ColorF(0x2E / 255.0f, 0x2E / 255.0f, 0x2E / 255.0f, bgAlpha)
+                                  : D2D1::ColorF(0xFC / 255.0f, 0xFC / 255.0f, 0xFC / 255.0f, bgAlpha);
+    const D2D1_COLOR_F bottom = dark ? D2D1::ColorF(0x25 / 255.0f, 0x25 / 255.0f, 0x25 / 255.0f, bgAlpha)
+                                     : D2D1::ColorF(0xF2 / 255.0f, 0xF2 / 255.0f, 0xF2 / 255.0f, bgAlpha);
+    ComPtr<ID2D1GradientStopCollection> stops;
+    const D2D1_GRADIENT_STOP gs[2] = {{0.0f, top}, {1.0f, bottom}};
+    rt->CreateGradientStopCollection(gs, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, stops.GetAddressOf());
+    ComPtr<ID2D1LinearGradientBrush> fill;
+    if (stops) {
+        rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(card.left, card.top),
+                                                                         D2D1::Point2F(card.left, card.bottom)),
+                                      stops.Get(), fill.GetAddressOf());
+    }
+    ComPtr<ID2D1PathGeometry> smoothGeo, smoothBorderGeo;
+    if (smooth) {
+        // 曲率连续的过渡区每角占 1.4r，卡片放不下时（r > 高/2.8）退回普通圆角：
+        // 半径 ≥ 高/2 时 D2D 自己会画成标准胶囊，正好是胶囊卡想要的全角效果。
+        const float fit = std::min(card.right - card.left, card.bottom - card.top) / 2.8f;
+        if (radius <= fit + 1.0f) { // 容差 1px：胶囊默认 25 只超 0.7，仍走平滑圆角（内部会夹到 24.3）
+            ComPtr<ID2D1Factory> factory;
+            rt->GetFactory(factory.GetAddressOf());
+            smoothGeo = MakeSmoothRectGeometry(factory.Get(), card, radius);
+            smoothBorderGeo = MakeSmoothRectGeometry(
+                factory.Get(), D2D1::RectF(card.left + 0.5f * s, card.top + 0.5f * s, card.right - 0.5f * s, card.bottom - 0.5f * s),
+                std::max(0.0f, radius - 0.5f * s));
+        }
+    }
+    if (fill) {
+        if (smoothGeo)
+            rt->FillGeometry(smoothGeo.Get(), fill.Get());
+        else
+            rt->FillRoundedRectangle(D2D1::RoundedRect(card, radius, radius), fill.Get());
+        ComPtr<ID2D1SolidColorBrush> border;
+        rt->CreateSolidColorBrush(dark ? D2D1::ColorF(1, 1, 1, 0.09f) : D2D1::ColorF(0, 0, 0, 0.07f), border.GetAddressOf());
+        if (border) {
+            if (smoothBorderGeo)
+                rt->DrawGeometry(smoothBorderGeo.Get(), border.Get(), 1.0f * s);
+            else
+                rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.5f * s, card.top + 0.5f * s,
+                                                                      card.right - 0.5f * s, card.bottom - 0.5f * s),
+                                                           radius, radius),
+                                         border.Get(), 1.0f * s);
+        }
+    }
+}
+
+// 「随背景」（theme==3）：按通知的实际背景决定文字用黑还是白。
+// 卡片底色和桌面快照那块按不透明度混合后再算亮度：亮底配黑字、暗底配白字。
+// 开了模糊、背后是深色壁纸时，也不会出现「深色背景 + 黑字」看不清的情况。
+// 返回 true = 用深色（黑）字。
+bool AdaptiveInkDark(const std::vector<unsigned char>& desk, int deskX, int deskY, int deskW, int deskH, int cardX,
+                     int cardY, int cardW, int cardH, bool cardDark, int opacity)
+{
+    const double cardLuma = cardDark ? 0.17 : 0.96; // 卡片自身底色的相对亮度
+    double luma = cardLuma;
+    const double alpha = std::clamp(opacity, 0, 100) / 100.0;
+    // 不透明时卡片底色就是全部背景，不用再看桌面
+    if (alpha < 0.999 && deskW > 0 && deskH > 0 && !desk.empty()) {
+        const int x0 = std::max(cardX, deskX), y0 = std::max(cardY, deskY);
+        const int x1 = std::min(cardX + cardW, deskX + deskW), y1 = std::min(cardY + cardH, deskY + deskH);
+        if (x1 > x0 && y1 > y0) {
+            double sum = 0.0;
+            int n = 0;
+            for (int y = y0; y < y1; y += 4) { // 每 4 像素取一个点，算平均亮度够用
+                const unsigned char* row = desk.data() + (size_t(y - deskY) * size_t(deskW)) * 4;
+                for (int x = x0; x < x1; x += 4) {
+                    const unsigned char* px = row + size_t(x - deskX) * 4; // BGRA
+                    sum += 0.299 * px[2] + 0.587 * px[1] + 0.114 * px[0];
+                    ++n;
+                }
+            }
+            if (n > 0) {
+                const double deskLuma = sum / double(n) / 255.0;
+                luma = deskLuma * (1.0 - alpha) + cardLuma * alpha;
+            }
+        }
+    }
+    return luma > 0.5; // 亮底 → 黑字
+}
+
+struct Canvas {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    void* bits = nullptr;
+    int w = 0, h = 0;
+    ComPtr<ID2D1DCRenderTarget> rt;
+
+    ~Canvas() { Release(); }
+
+    void Release()
+    {
+        rt.Reset();
+        if (dc && old)
+            SelectObject(dc, old);
+        if (bmp)
+            DeleteObject(bmp);
+        if (dc)
+            DeleteDC(dc);
+        dc = nullptr;
+        bmp = nullptr;
+        old = nullptr;
+        bits = nullptr;
+        w = h = 0;
+    }
+
+    bool Ensure(ID2D1Factory* factory, int width, int height)
+    {
+        if (rt && w == width && h == height)
+            return true;
+        Release();
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = width;
+        bi.bmiHeader.biHeight = -height; // 自顶向下
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        dc = CreateCompatibleDC(nullptr);
+        if (!dc)
+            return false;
+        void* px = nullptr;
+        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &px, nullptr, 0);
+        if (!bmp || !px) {
+            Release();
+            return false;
+        }
+        old = SelectObject(dc, bmp);
+        w = width;
+        h = height;
+        bits = px;
+        const D2D1_RENDER_TARGET_PROPERTIES props =
+            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        if (FAILED(factory->CreateDCRenderTarget(&props, rt.GetAddressOf()))) {
+            Release();
+            return false;
+        }
+        RECT rc{0, 0, width, height};
+        if (FAILED(rt->BindDC(dc, &rc))) {
+            Release();
+            return false;
+        }
+        return true;
+    }
+
+    // 预乘 alpha：整块像素按系数衰减即可整体淡入淡出。
+    void Fade(float alpha)
+    {
+        if (!bits || alpha >= 0.999f)
+            return;
+        const float a = std::clamp(alpha, 0.0f, 1.0f);
+        auto* p = static_cast<uint8_t*>(bits);
+        const size_t n = size_t(w) * size_t(h) * 4;
+        for (size_t i = 0; i < n; i += 4) {
+            p[i + 0] = uint8_t(p[i + 0] * a);
+            p[i + 1] = uint8_t(p[i + 1] * a);
+            p[i + 2] = uint8_t(p[i + 2] * a);
+            p[i + 3] = uint8_t(p[i + 3] * a);
+        }
+    }
+
+    void Present(HWND hwnd, int x, int y)
+    {
+        if (!dc || !bmp)
+            return;
+        HDC screen = GetDC(nullptr);
+        POINT dst{x, y};
+        POINT src{0, 0};
+        SIZE size{w, h};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(hwnd, screen, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
+        ReleaseDC(nullptr, screen);
+    }
+};
+
+} // namespace
+
+struct ToastHost::Painter {
+    ComPtr<ID2D1Factory> d2d;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IDWriteTextFormat> fApp, fTitle, fBody, fTime, fGlyph, fSmall, fMacTitle, fMacBody;
+    std::map<std::wstring, ComPtr<ID2D1Bitmap>> icons;
+    float scale = 0;
+
+    bool Init()
+    {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf())))
+            return false;
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))))
+            return false;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.GetAddressOf()))))
+            return false;
+        return true;
+    }
+
+    bool EnsureFormats(float s)
+    {
+        if (scale == s && fTitle)
+            return true;
+        scale = s;
+        const wchar_t* family = L"Microsoft YaHei UI";
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                            12 * s, L"zh-CN", fApp.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 14 * s, L"zh-CN", fTitle.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                            13 * s, L"zh-CN", fBody.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                            12 * s, L"zh-CN", fTime.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 9 * s, L"en-US", fGlyph.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 12 * s, L"zh-CN", fSmall.ReleaseAndGetAddressOf())))
+            return false;
+
+        if (fSmall) {
+            fSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            fSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fSmall->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+
+        // Mac 风格：标题偏大加粗、正文次之，均单行截断；尺寸按卡片宽度等比缩小。
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 15 * s, L"zh-CN", fMacTitle.ReleaseAndGetAddressOf())))
+            return false;
+        if (FAILED(dwrite->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                            DWRITE_FONT_STRETCH_NORMAL, 13 * s, L"zh-CN", fMacBody.ReleaseAndGetAddressOf())))
+            return false;
+        fMacTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        fMacTitle->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fMacBody->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        fMacBody->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        fApp->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        fApp->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        fBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        fBody->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_DEFAULT, 0, 0);
+        fTime->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        fTime->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fTime->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        fGlyph->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fGlyph->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        return true;
+    }
+
+    // 从 exe 取 32px 图标（带 alpha），转成 D2D 位图。
+    // 程序自带图标（res/app.rc 的 IDI_APPICON）：卡片的"头像"就是它，和 exe/托盘一致。
+    // 位图属于某一渲染目标，必须每次为目标新建（跨目标复用会 D2DERR_WRONG_RESOURCE_DOMAIN）。
+    ComPtr<ID2D1Bitmap> LoadOwn(ID2D1RenderTarget* rt)
+    {
+        ComPtr<ID2D1Bitmap> ownIcon;
+        if (!wic || !rt)
+            return ownIcon;
+        HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR);
+        if (!icon)
+            icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        if (!icon) {
+            Log(L"card: 自带图标缺失，退回 exe 图标");
+            return nullptr;
+        }
+        ICONINFO ii{};
+        if (GetIconInfo(icon, &ii)) {
+            ComPtr<IWICBitmap> wicbmp;
+            if (ii.hbmColor && SUCCEEDED(wic->CreateBitmapFromHBITMAP(ii.hbmColor, nullptr, WICBitmapUseAlpha, wicbmp.GetAddressOf())) &&
+                wicbmp) {
+                ComPtr<IWICFormatConverter> converter;
+                if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf())) && converter &&
+                    SUCCEEDED(converter->Initialize(wicbmp.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                    WICBitmapPaletteTypeCustom))) {
+                    const D2D1_BITMAP_PROPERTIES props =
+                        D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    rt->CreateBitmapFromWicBitmap(converter.Get(), &props, ownIcon.GetAddressOf());
+                }
+            }
+            if (ii.hbmColor)
+                DeleteObject(ii.hbmColor);
+            if (ii.hbmMask)
+                DeleteObject(ii.hbmMask);
+        }
+        DestroyIcon(icon);
+        return ownIcon;
+    }
+
+    // 文件头像：用户在「会话头像」页挑的图片（微信缓存里是无扩展名的 jpg，WIC 按内容认格式）。
+    // 先整块读进内存再 CreateDecoderFromMemory：CreateDecoderFromFilename 的句柄
+    // 会随缓存的位图/解码器存活，之前出现过「解除绑定后 PNG 一直被占用、重新抓取写不进」。
+    ComPtr<ID2D1Bitmap> LoadImageFile(const std::wstring& path, ID2D1RenderTarget* rt)
+    {
+        if (path.empty() || !wic || !rt)
+            return nullptr;
+        ComPtr<IWICBitmapDecoder> decoder;
+        // buf 必须活到解码结束：InitializeFromMemory 不复制数据，提前析构 = 解码器引用已释放内存
+        std::vector<BYTE> buf;
+        {
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE)
+                return nullptr;
+            LARGE_INTEGER sz{};
+            GetFileSizeEx(f, &sz);
+            buf.resize(size_t(sz.QuadPart));
+            DWORD got = 0;
+            const BOOL rd = ReadFile(f, buf.data(), DWORD(buf.size()), &got, nullptr);
+            CloseHandle(f);
+            if (!rd || got != buf.size() || buf.empty())
+                return nullptr;
+            ComPtr<IWICStream> memStream;
+            if (FAILED(wic->CreateStream(memStream.GetAddressOf())) || !memStream ||
+                FAILED(memStream->InitializeFromMemory(buf.data(), UINT(buf.size()))) ||
+                FAILED(wic->CreateDecoderFromStream(memStream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
+                                                    decoder.GetAddressOf())) ||
+                !decoder)
+                return nullptr;
+        }
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || !frame)
+            return nullptr;
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(wic->CreateFormatConverter(converter.GetAddressOf())) || !converter ||
+            FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                         WICBitmapPaletteTypeCustom)))
+            return nullptr;
+        ComPtr<ID2D1Bitmap> bmp;
+        const D2D1_BITMAP_PROPERTIES props =
+            D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(rt->CreateBitmapFromWicBitmap(converter.Get(), &props, bmp.GetAddressOf())))
+            return nullptr;
+        return bmp;
+    }
+
+    // 圆角裁剪后画图：头像方图直接画是硬直角，和卡片的圆角对不上。
+    void DrawRound(ID2D1RenderTarget* rt, ID2D1Bitmap* bmp, const D2D1_RECT_F& r, float radius)
+    {
+        if (!bmp || !rt)
+            return;
+        ComPtr<ID2D1RoundedRectangleGeometry> geo;
+        ComPtr<ID2D1Layer> layer;
+        if (!d2d || FAILED(d2d->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, radius, radius), geo.GetAddressOf())) ||
+            !geo || FAILED(rt->CreateLayer(layer.GetAddressOf())) || !layer) {
+            rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            return;
+        }
+        const D2D1_LAYER_PARAMETERS lp =
+            D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->PushLayer(lp, layer.Get());
+        rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->PopLayer();
+    }
+
+    // 连续曲率（squircle）圆角裁剪画图：和 Mac 卡片背景同一套曲率曲线，头像观感与卡片一致。
+    void DrawSmooth(ID2D1DCRenderTarget* rt, ID2D1Bitmap* bmp, const D2D1_RECT_F& r, float radius)
+    {
+        if (!bmp || !rt || !d2d)
+            return;
+        ComPtr<ID2D1Factory> factory;
+        rt->GetFactory(factory.GetAddressOf());
+        ComPtr<ID2D1Geometry> geo = MakeSmoothRectGeometry(factory.Get(), r, radius);
+        ComPtr<ID2D1Layer> layer;
+        if (!geo || FAILED(rt->CreateLayer(layer.GetAddressOf())) || !layer) {
+            rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            return;
+        }
+        const D2D1_LAYER_PARAMETERS lp =
+            D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->PushLayer(lp, layer.Get());
+        rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        rt->PopLayer();
+    }
+
+    ComPtr<ID2D1Bitmap> Load(const std::wstring& exe, ID2D1RenderTarget* rt)
+    {
+        if (exe.empty() || !wic || !rt)
+            return nullptr;
+        ComPtr<IShellItemImageFactory> factory;
+        const HRESULT hr1 = SHCreateItemFromParsingName(exe.c_str(), nullptr, IID_PPV_ARGS(factory.GetAddressOf()));
+        if (FAILED(hr1) || !factory)
+            return nullptr;
+        HBITMAP hbmp = nullptr;
+        const SIZE size{32, 32};
+        if (FAILED(factory->GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbmp)) || !hbmp)
+            return nullptr;
+        ComPtr<IWICBitmap> wicbmp;
+        ComPtr<ID2D1Bitmap> bmp;
+        if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUseAlpha, wicbmp.GetAddressOf())) && wicbmp) {
+            // D2D 只吃预乘 BGRA：先过一道格式转换，直接喂原始位图会失败。
+            ComPtr<IWICFormatConverter> converter;
+            if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf())) && converter &&
+                SUCCEEDED(converter->Initialize(wicbmp.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                WICBitmapPaletteTypeCustom))) {
+                const D2D1_BITMAP_PROPERTIES props =
+                    D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                rt->CreateBitmapFromWicBitmap(converter.Get(), &props, bmp.GetAddressOf());
+            }
+        }
+        DeleteObject(hbmp);
+        return bmp;
+    }
+};
+
+struct ToastHost::Item {
+    Notice n;
+    HWND hwnd = nullptr;
+    Canvas canvas;
+    float x = 0, y = 0, yTarget = 0;
+    float alpha = 0, alphaTarget = 1;
+    int remainingMs = 6000;
+    bool hover = false, closeHover = false, muteHover = false, dying = false, placed = false, needPaint = true, iconTried = false;
+    bool drag = false;        // 测试卡（效果测试）：开了「自定义位置」才能按住左键拖动
+    bool dragging = false;    // 拖动进行中
+    bool dragMoved = false;   // 这次按住已经真的移动过（超过阈值，松手算拖动不算点击）
+    POINT dragStartCursor{};  // 按下时光标位置
+    float dragStartX = 0, dragStartY = 0; // 按下时卡片位置
+    bool blurTried = false;            // 毛玻璃背景只在第一帧截一次（之后窗口已经盖住桌面）
+    ComPtr<ID2D1Bitmap> bgBlur;        // 圆角遮罩好的模糊背景
+    float cornerY = 0; // Mac 卡：标题行墨迹的光学中心（页面坐标），HotZones 把 ×/不再提醒 热区垂直对齐到这一行
+    int pageW = 0, pageH = 0, cardW = 0, cardH = 0;
+    float s = 1;
+    bool dark = true;
+    ComPtr<ID2D1Bitmap> icon;
+};
+
+ToastHost& ToastHost::Get()
+{
+    static ToastHost host;
+    return host;
+}
+
+bool ToastHost::Create(HINSTANCE instance)
+{
+    instance_ = instance;
+    painter_ = std::make_unique<Painter>();
+    if (!painter_->Init())
+        return false;
+    scale_ = float(GetDpi()) / 96.0f;
+    ApplyTheme();
+
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.style = 0;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kCardClass;
+    if (!RegisterClassExW(&wc))
+        return false;
+
+    WNDCLASSEXW ec{sizeof(ec)};
+    ec.lpfnWndProc = EngineProc;
+    ec.hInstance = instance;
+    ec.lpszClassName = kEngineClass;
+    if (!RegisterClassExW(&ec))
+        return false;
+
+    // 注意：这里不能再用 HWND_MESSAGE。消息窗口不是桌面上的顶层窗口，既不能成为前台窗口，
+    // 也不能作为 TrackPopupMenu 的宿主 —— 托盘右键会完全没反应。改成一个隐藏的 1×1 工具窗口。
+    engine_ = CreateWindowExW(WS_EX_TOOLWINDOW, kEngineClass, L"WeChatNotify", WS_POPUP, -32000, -32000, 1, 1, nullptr,
+                              nullptr, instance, nullptr);
+    if (!engine_)
+        return false;
+    // 必须真的"可见"（虽然只有 1×1 且在屏幕外）：explorer 的托盘只给可见窗口投递点击消息，
+    // 隐藏窗口的图标点下去毫无反应。
+    ShowWindow(engine_, SW_SHOWNOACTIVATE);
+    SetTimer(engine_, 1, 15, nullptr);
+    return true;
+}
+
+void ToastHost::ApplyTheme()
+{
+    const bool dark = options_.theme == 2 ? true : options_.theme == 1 ? false : SystemUsesDark();
+    if (dark == dark_)
+        return;
+    dark_ = dark;
+    for (auto& item : items_) {
+        item->dark = dark;
+        item->needPaint = true;
+    }
+}
+
+void ToastHost::SetOptions(const CardOptions& options)
+{
+    options_ = options;
+    ApplyTheme();
+    scale_ = float(GetDpi()) / 96.0f;
+    Relayout();
+}
+
+void ToastHost::SetAvatars(std::vector<std::pair<std::wstring, std::wstring>> table)
+{
+    avatars_ = std::move(table);
+    // 正在显示的卡片也换成新头像：清掉图标缓存，下一帧重画
+    for (auto& item : items_) {
+        item->icon = nullptr;
+        item->iconTried = false;
+        item->needPaint = true;
+    }
+}
+
+std::wstring ToastHost::AvatarFor(const std::wstring& chat) const
+{
+    for (const auto& [name, path] : avatars_)
+        if (_wcsicmp(name.c_str(), chat.c_str()) == 0)
+            return path;
+    return {};
+}
+
+bool ToastHost::WorkArea(RECT& out) const
+{
+    MONITORINFO mi{sizeof(mi)};
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!GetMonitorInfoW(mon, &mi))
+        return false;
+    out = mi.rcWork;
+    return true;
+}
+
+// 截一张整个虚拟桌面的快照。只在屏幕上没有卡片时调用：那一刻截到的才是真实桌面，
+// 不会把上一张卡片（新卡正好落在旧卡的位置）或者正在画的这张自己拍进去。
+bool ToastHost::GrabDesktop()
+{
+    deskValid_ = false;
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0)
+        return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen)
+        return false;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = vw;
+    bi.bmiHeader.biHeight = -vh; // 负数 = 自上而下
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (dib && bits) {
+        HGDIOBJ old = SelectObject(mem, dib);
+        BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
+        SelectObject(mem, old);
+        desk_.assign(static_cast<unsigned char*>(bits),
+                     static_cast<unsigned char*>(bits) + size_t(vw) * size_t(vh) * 4);
+        deskX_ = vx;
+        deskY_ = vy;
+        deskW_ = vw;
+        deskH_ = vh;
+        deskValid_ = true;
+    }
+    if (dib)
+        DeleteObject(dib);
+    if (mem)
+        DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return deskValid_;
+}
+
+void ToastHost::Show(Notice notice)
+{
+    if (!painter_)
+        return;
+    // 全屏游戏、演示模式、专注助手：跟 Windows 一样不打扰。
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+        (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE || state == QUNS_NOT_PRESENT || state == QUNS_QUIET_TIME)) {
+        Log(L"card: 系统状态 %d 不弹卡片", int(state));
+        return;
+    }
+    auto item = std::make_unique<Item>();
+    item->n = std::move(notice);
+    item->s = scale_;
+    item->dark = dark_;
+    const bool mac = options_.style == 1;
+    // 宽高来自样式页「卡片外观」的宽度/高度滑块（各外观一套值）；没设置时回退到内置尺寸
+    const int defW = mac ? kWm : kW;
+    const int defH = mac ? kHm : kH;
+    const int minH = mac ? kMinCardHeightMac : kMinCardHeightCard;
+    const int wantW = std::clamp(options_.width > 0 ? options_.width : defW, kMinCardWidth, kMaxCardWidth);
+    const int wantH = std::clamp(options_.height > 0 ? options_.height : defH, minH, kMaxCardHeight);
+    item->cardW = int(std::lround(wantW * scale_));
+    item->cardH = int(std::lround(wantH * scale_));
+    const int margin = int(std::lround((mac ? kShadowMac : kShadow) * scale_));
+    item->pageW = item->cardW + margin * 2;
+    item->pageH = item->cardH + margin * 2;
+    item->remainingMs = std::max(1000, options_.timeoutSec * 1000);
+    item->drag = notice.drag;
+
+    if (!painter_->EnsureFormats(scale_))
+        return;
+    item->icon = nullptr; // 图标按需从 exe 提取（见 Paint）
+
+    item->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kCardClass, L"", WS_POPUP, 0, 0,
+                                 item->pageW, item->pageH, nullptr, nullptr, instance_, nullptr);
+    if (!item->hwnd)
+        return;
+    SetWindowLongPtrW(item->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(item.get()));
+
+    // 「模糊」要的是卡片背后的真实桌面：屏幕上没有卡片时才截，截一次给这一批卡片共用。
+    // 之前是在 Paint 里现截，那时前一张卡片已经在同一位置显示，拍到的就是它自己。
+    // 「随背景」（theme==3）判断文字黑白也要这份快照：卡片半透明时桌面会透出来。
+    if ((options_.blur > 0 || options_.theme == 3) && !deskValid_) {
+        bool anyVisible = false;
+        for (auto& it : items_)
+            if (!it->dying)
+                anyVisible = true;
+        if (!anyVisible)
+            GrabDesktop();
+    }
+
+    items_.push_back(std::move(item));
+
+    // 超过上限：最早的一张先走。
+    int active = 0;
+    for (auto& it : items_)
+        if (!it->dying)
+            ++active;
+    for (auto& it : items_)
+        if (active > std::max(1, options_.maxCards) && !it->dying) {
+            Dismiss(*it);
+            --active;
+        }
+
+    Relayout();
+    Tick();
+}
+
+void ToastHost::Dismiss(Item& item)
+{
+    if (item.dying)
+        return;
+    item.dying = true;
+    item.alphaTarget = 0.0f;
+    item.yTarget = item.y - 10 * item.s;
+    Relayout();
+}
+
+void ToastHost::DestroyItem(Item& item)
+{
+    if (item.hwnd) {
+        SetWindowLongPtrW(item.hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(item.hwnd);
+        item.hwnd = nullptr;
+    }
+}
+
+// 右上角两个按钮的命中矩形（像素，相对分层窗口左上角）。绘制和鼠标处理共用一套坐标。
+void ToastHost::HotZones(const Item& item, RECT& close, RECT& mute) const
+{
+    const float s = item.s;
+    // Mac 卡片投影边距是 kShadowMac(6)，普通卡片是 kShadow(16)；用错会把 ×/不再提醒 整体推偏。
+    const float shadow = (options_.style == 1 ? kShadowMac : kShadow) * s;
+    const float pad = kPad * s;
+    const float right = shadow + float(item.cardW) - pad;
+    if (options_.style == 1 && item.cornerY > 0) {
+        // Mac 卡：× 热区垂直居中对齐标题行（item.cornerY 由 PaintMac 按标题墨迹光学中心写入），
+        // 不再写死在卡片顶部，否则卡片一改高就与时间/不再提醒错位。
+        const float half = 12 * s;
+        close = RECT{LONG(std::lround(right - 24 * s)), LONG(std::lround(item.cornerY - half)),
+                     LONG(std::lround(right)), LONG(std::lround(item.cornerY + half))};
+    } else {
+        close = RECT{LONG(std::lround(right - 24 * s)), LONG(std::lround(shadow + pad - 6 * s)), LONG(std::lround(right)),
+                     LONG(std::lround(shadow + pad + 18 * s))};
+    }
+    // “不再提醒”贴着关闭按钮左边，留 10px 缝
+    const float gap = 10 * s, pill = 60 * s;
+    mute = RECT{LONG(std::lround(close.left - gap - pill)), close.top, LONG(std::lround(close.left - gap)), close.bottom};
+}
+
+void ToastHost::MoveTestCardBy(int dx, int dy)
+{
+    if (!options_.customPos)
+        return;
+    Item* target = nullptr;
+    for (auto& it : items_)
+        if (it->drag && !it->dying && !it->dragging)
+            target = it.get();
+    if (!target)
+        return;
+
+    RECT mw{};
+    HMONITOR mon = MonitorFromWindow(target->hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (mon && GetMonitorInfoW(mon, &mi))
+        mw = mi.rcWork;
+    if (!mw.right && !mw.bottom)
+        WorkArea(mw);
+    const int pad = int(std::lround(4 * target->s));
+    float nx = std::clamp(target->x + float(dx), float(mw.left + pad),
+                          float(std::max(mw.left + pad, mw.right - target->cardW - pad)));
+    float ny = std::clamp(target->y + float(dy), float(mw.top + pad),
+                          float(std::max(mw.top + pad, mw.bottom - target->cardH - pad)));
+    target->x = nx;
+    target->y = ny;
+    target->yTarget = ny;
+    target->blurTried = false; // 背景变了：下一帧重新取模糊快照
+    target->needPaint = true;
+    const float shadow = float(int(std::lround((options_.style == 1 ? kShadowMac : kShadow) * target->s)));
+    SetWindowPos(target->hwnd, nullptr, int(std::lround(nx - shadow)), int(std::lround(ny - shadow)), 0, 0,
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOREDRAW);
+
+    const int fx = int(std::lround(nx)), fy = int(std::lround(ny));
+    Log(L"card: 方向键微调 → (%d,%d) 位移 (%d,%d)", fx, fy, dx, dy);
+    // 只更新锚点给下一张新卡用，不 Relayout：否则会把屏幕上正在显示的正常消息卡
+    // 也按新锚点重排（表现为按方向键时正常卡突然往上跳）。
+    options_.customX = fx;
+    options_.customY = fy;
+    if (posHandler_)
+        posHandler_(fx, fy); // 只写配置；不会再触发全局重排
+    Tick();
+}
+
+void ToastHost::DismissAll()
+{
+    for (auto& item : items_)
+        Dismiss(*item);
+}
+
+void ToastHost::Relayout()
+{
+    RECT work{};
+    if (!WorkArea(work))
+        return;
+    const int margin = int(std::lround(kMargin * scale_));
+    const int gap = int(std::lround((options_.style == 1 ? kGapMac : kGap) * scale_));
+
+    const bool left = options_.corner == 0 || options_.corner == 3;
+    const bool centerX = options_.corner == 4 || options_.corner == 5; // 中上/中下：水平居中
+    // 自定义位置（custom_pos）：最新卡顶边贴用户拖测试卡设定的 customX/customY，
+    // 从下方往上弹入、旧卡往上叠（用户 2026-12-05 要求，与底部角落的手感一致）。
+    // 没拖过（customX/customY 全 0）时先按 corner 锚点走，拖完才有自己的位置。
+    const bool custom = options_.customPos && (options_.customX != 0 || options_.customY != 0);
+    const bool top = custom || options_.corner == 0 || options_.corner == 2 || options_.corner == 4;
+    // 最新的卡片贴屏幕边（或自定义锚点），旧卡片依次向外叠；每张用自己的尺寸（Win11 / Mac 可同屏共存）。
+    int y = custom ? options_.customY : (top ? work.top + margin : work.bottom - margin);
+    for (int i = int(items_.size()) - 1; i >= 0; --i) {
+        Item& item = *items_[i];
+        if (item.dying)
+            continue;
+        const int cardW = item.cardW, cardH = item.cardH;
+        const int x = custom ? options_.customX
+                             : (centerX ? work.left + (work.right - work.left - cardW) / 2
+                                        : (left ? work.left + margin : work.right - margin - cardW));
+        if (!custom && !top)
+            y -= cardH;
+        item.x = float(x);
+        // 位置变了（新卡把这张顶下去）：模糊底图要按新位置重算。旧位图先留着，
+        // 等滑到位再替换，避免滑动过程中背景闪空。
+        if (item.yTarget != float(y)) {
+            item.yTarget = float(y);
+            item.blurTried = false;
+        }
+        if (!item.placed) {
+            // 新卡片从下方 12px 滑入（仅顶部角落从上方滑入；自定义位置一律往上弹）。
+            item.y = item.yTarget + (top && !custom ? -12.0f : 12.0f) * scale_;
+            item.placed = true;
+        }
+        if (custom)
+            y -= cardH + gap; // 旧卡往锚点上方叠
+        else
+            y += top ? cardH + gap : -gap;
+    }
+}
+
+void ToastHost::Tick()
+{
+    if (!painter_)
+        return;
+
+    static int themeCheck = 0;
+    if (++themeCheck > 60) {
+        themeCheck = 0;
+        ApplyTheme();
+    }
+
+    for (size_t i = 0; i < items_.size();) {
+        Item& item = *items_[i];
+        bool moved = false;
+
+        const float dy = item.yTarget - item.y;
+        if (std::fabs(dy) > 0.25f) {
+            item.y += dy * 0.35f;
+            moved = true;
+        } else if (item.y != item.yTarget) {
+            item.y = item.yTarget;
+            moved = true;
+        }
+        const float da = item.alphaTarget - item.alpha;
+        if (std::fabs(da) > 0.004f) {
+            item.alpha += da * 0.30f;
+            moved = true;
+        } else if (item.alpha != item.alphaTarget) {
+            item.alpha = item.alphaTarget;
+            moved = true;
+        }
+
+        if (item.dying && item.alpha <= 0.02f) {
+            DestroyItem(item);
+            items_.erase(items_.begin() + ptrdiff_t(i));
+            continue;
+        }
+
+        if (moved || item.needPaint) {
+            item.needPaint = false;
+            Paint(item);
+        }
+
+        // 「自定义位置」测试卡不自动消失：点击开关就弹出来，用户要慢慢拖/按方向键微调，
+        // 超时会自动跑掉就没法定位了；关掉自定义模式后恢复普通超时。
+        const bool positioning = item.drag && options_.customPos;
+        if (!paused_ && !item.dying && !item.hover && !positioning) {
+            item.remainingMs -= 15;
+            if (item.remainingMs <= 0)
+                Dismiss(item);
+        }
+        ++i;
+    }
+
+    // 卡片全清空后把桌面快照作废：下一张卡片进来时屏幕是干净的，那时再截才准
+    if (items_.empty())
+        deskValid_ = false;
+}
+
+void ToastHost::Paint(Item& item)
+{
+    Painter& p = *painter_;
+    if (!p.EnsureFormats(scale_) || !p.d2d)
+        return;
+    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH))
+        return;
+
+    ID2D1DCRenderTarget* rt = item.canvas.rt.Get();
+    const float s = scale_;
+    if (options_.style == 1) {
+        PaintMac(item);
+        return;
+    }
+    const float shadow = float(int(std::lround(kShadow * s)));
+    const float cardW = float(item.cardW);
+    const float cardH = float(item.cardH);
+    const D2D1_RECT_F card = D2D1::RectF(shadow, shadow, shadow + cardW, shadow + cardH);
+    // 圆角与不透明度来自「样式 → 卡片外观」两个滑块；半径超过卡高一半时按半高算（全角胶囊）
+    const float radius =
+        std::min(std::clamp(float(options_.radius), 0.0f, 60.0f) * s, std::min(cardW, cardH) / 2.0f);
+    const float alpha = std::clamp(options_.opacity, 0, 100) / 100.0f;
+    const float pad = kPad * s;
+
+    rt->BeginDraw();
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush.GetAddressOf());
+    // 「模糊」：从桌面快照里裁卡片背后那块（快照在屏幕上没卡片时截，见 GrabDesktop）
+    // 必须等卡片滑到最终位置再截背景：滑入途中 item.y 还停在「最新一张」的位置，
+    // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
+    if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
+        item.blurTried = true;
+        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_},
+                                      int(std::lround(item.x)) - int(shadow),
+                                      int(std::lround(item.yTarget)) - int(shadow),
+                                      item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
+    }
+    if (item.bgBlur)
+        rt->DrawBitmap(item.bgBlur.Get(), D2D1::RectF(0, 0, float(item.pageW), float(item.pageH)), 1.0f,
+                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    DrawCardBackground(rt, card, radius, item.dark, s, alpha, false, ShadowBoost(options_.shadow));
+
+    // 「随背景」：文字颜色按通知的实际背景来定（亮底黑字、暗底白字），其余模式跟卡片主题一致
+    const bool inkDark =
+        options_.theme == 3
+            ? AdaptiveInkDark(desk_, deskX_, deskY_, deskW_, deskH_, int(std::lround(item.x)),
+                              int(std::lround(item.y)), item.cardW, item.cardH, item.dark, options_.opacity)
+            : !item.dark;
+    const D2D1_COLOR_F textColor =
+        inkDark ? D2D1::ColorF(0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f, 1.0f)
+                : D2D1::ColorF(0xF4 / 255.0f, 0xF4 / 255.0f, 0xF4 / 255.0f, 1.0f);
+    const D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
+
+    // 图标
+    const float iconSize = 20 * s;
+    const D2D1_RECT_F iconRect = D2D1::RectF(card.left + pad, card.top + pad - 2 * s, card.left + pad + iconSize,
+                                             card.top + pad - 2 * s + iconSize);
+    if (!item.iconTried) {
+        item.iconTried = true;
+        // 来源自定义图片优先（「来源」页给多开实例设的图），其次会话头像，
+        // 再程序图标，最后微信 exe 图标。
+        const std::wstring avatar = AvatarFor(item.n.chat);
+        if (!item.n.sourceImage.empty())
+            item.icon = p.LoadImageFile(item.n.sourceImage, rt);
+        if (!item.icon && !avatar.empty())
+            item.icon = p.LoadImageFile(avatar, rt);
+        if (!item.icon)
+            item.icon = p.LoadOwn(rt);
+        if (!item.icon)
+            item.icon = p.Load(item.n.exe, rt);
+        Log(L"card: 头像 %s", item.icon ? (!item.n.sourceImage.empty() ? L"来源图片"
+                                             : (avatar.empty() ? L"程序图标" : L"已关联图片"))
+                                       : L"缺失，用占位块");
+    }
+    if (item.icon) {
+        p.DrawRound(rt, item.icon.Get(), iconRect, 4 * s);
+    } else if (brush) {
+        brush->SetColor(D2D1::ColorF(0.03f, 0.76f, 0.38f, 0.85f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(iconRect, 4 * s, 4 * s), brush.Get());
+    }
+
+    ComPtr<ID2D1SolidColorBrush> textBrush;
+    rt->CreateSolidColorBrush(textColor, textBrush.GetAddressOf());
+    ComPtr<ID2D1SolidColorBrush> subBrush;
+    rt->CreateSolidColorBrush(subColor, subBrush.GetAddressOf());
+
+    const float textLeft = card.left + pad + iconSize + 10 * s;
+    const float textRight = card.right - pad;
+    const float rowTop = card.top + pad - 6 * s;
+
+    if (subBrush && p.fApp) {
+        ComPtr<IDWriteTextLayout> layout;
+        // 显示位置 = 标题栏：真实消息的顶栏灰字「微信」换成来源标题（通用卡的粗体已换，灰字保持「微信」）
+        const bool generic = item.n.chat == L"\u5fae\u4fe1\u901a\u77e5";
+        const std::wstring app = (options_.titlePos == 2 && !generic && !item.n.sourceTitle.empty())
+                                     ? item.n.sourceTitle
+                                     : L"\u5fae\u4fe1";
+        p.dwrite->CreateTextLayout(app.c_str(), UINT32(app.size()), p.fApp.Get(), textRight - textLeft - 40 * s, 24 * s,
+                                   layout.GetAddressOf());
+        if (layout)
+            rt->DrawTextLayout(D2D1::Point2F(textLeft, rowTop), layout.Get(), subBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    // 右上角：默认显示时间，悬停时换成 [不再提醒] + 关闭按钮。
+    RECT rcClose{}, rcMute{};
+    HotZones(item, rcClose, rcMute);
+    const D2D1_RECT_F closeRect =
+        D2D1::RectF(float(rcClose.left), float(rcClose.top), float(rcClose.right), float(rcClose.bottom));
+    const D2D1_RECT_F muteRect = D2D1::RectF(float(rcMute.left), float(rcMute.top), float(rcMute.right), float(rcMute.bottom));
+    if (item.hover) {
+        ComPtr<ID2D1SolidColorBrush> mb;
+        const D2D1_COLOR_F pillBg =
+            inkDark ? (item.muteHover ? D2D1::ColorF(0, 0, 0, 0.10f) : D2D1::ColorF(0, 0, 0, 0.05f))
+                    : (item.muteHover ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(1, 1, 1, 0.10f));
+        rt->CreateSolidColorBrush(pillBg, mb.GetAddressOf());
+        if (mb && !item.n.chat.empty()) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(muteRect, 4 * s, 4 * s), mb.Get());
+            mb->SetColor(inkDark ? D2D1::ColorF(0, 0, 0, 0.72f) : D2D1::ColorF(1, 1, 1, 0.86f));
+            const std::wstring label = L"\u4e0d\u518d\u63d0\u9192";
+            ComPtr<IDWriteTextLayout> ml;
+            p.dwrite->CreateTextLayout(label.c_str(), UINT32(label.size()), p.fSmall.Get(), muteRect.right - muteRect.left,
+                                       muteRect.bottom - muteRect.top, ml.GetAddressOf());
+            if (ml)
+                rt->DrawTextLayout(D2D1::Point2F(muteRect.left, muteRect.top), ml.Get(), mb.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        ComPtr<ID2D1SolidColorBrush> hb;
+        rt->CreateSolidColorBrush(inkDark ? D2D1::ColorF(0, 0, 0, 0.06f) : D2D1::ColorF(1, 1, 1, 0.10f), hb.GetAddressOf());
+        if (hb) {
+            // 只有指到关闭按钮才铺底色，否则和左边的“不再提醒”糊成一条。
+            if (item.closeHover)
+                rt->FillRoundedRectangle(D2D1::RoundedRect(closeRect, 4 * s, 4 * s), hb.Get());
+            hb->SetColor(inkDark ? D2D1::ColorF(0, 0, 0, 0.80f) : D2D1::ColorF(1, 1, 1, 0.92f));
+            ComPtr<IDWriteTextLayout> gl;
+            p.dwrite->CreateTextLayout(L"\uE711", 1, p.fGlyph.Get(), closeRect.right - closeRect.left, closeRect.bottom - closeRect.top,
+                                       gl.GetAddressOf());
+            if (gl)
+                rt->DrawTextLayout(D2D1::Point2F(closeRect.left, closeRect.top), gl.Get(), hb.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    } else if (subBrush && p.fTime) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t clock[16]{};
+        swprintf_s(clock, L"%02u:%02u", st.wHour, st.wMinute);
+        ComPtr<IDWriteTextLayout> layout;
+        p.dwrite->CreateTextLayout(clock, UINT32(wcslen(clock)), p.fTime.Get(), 48 * s, 24 * s, layout.GetAddressOf());
+        float clockW = 0;
+        if (layout) {
+            DWRITE_TEXT_METRICS tm{};
+            layout->GetMetrics(&tm);
+            clockW = tm.widthIncludingTrailingWhitespace;
+            rt->DrawTextLayout(D2D1::Point2F(card.right - pad - 48 * s, rowTop), layout.Get(), subBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        // 显示位置 = 时间旁：来源标题灰色小字紧贴时间字形左缘（时间右对齐，别按整格宽留大空隙）
+        if (options_.titlePos == 3 && !item.n.sourceTitle.empty()) {
+            const float timeLeft = card.right - pad - clockW; // 右对齐时间的字形左缘
+            const D2D1_RECT_F tagRect = D2D1::RectF(textLeft, rowTop, std::max(textLeft, timeLeft - 6 * s), rowTop + 24 * s);
+            ComPtr<IDWriteTextLayout> tl;
+            p.dwrite->CreateTextLayout(item.n.sourceTitle.c_str(), UINT32(item.n.sourceTitle.size()), p.fSmall.Get(),
+                                       tagRect.right - tagRect.left, tagRect.bottom - tagRect.top, tl.GetAddressOf());
+            if (tl) {
+                tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                ComPtr<IDWriteInlineObject> sign;
+                p.dwrite->CreateEllipsisTrimmingSign(p.fSmall.Get(), sign.GetAddressOf());
+                DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                tl->SetTrimming(&trimming, sign.Get());
+                rt->DrawTextLayout(D2D1::Point2F(tagRect.left, tagRect.top), tl.Get(), subBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
+
+    // 标题：显示位置 0=会话前 来源 会话名；1=会话后 会话名 来源（不加方括号）；
+    // 2=标题栏：会话名不动，把标题栏里的「微信通知」换成来源标题（通用卡/预览卡的粗体行）；3=时间旁（标题不动）
+    const D2D1_RECT_F titleRect = D2D1::RectF(card.left + pad, card.top + 44 * s, card.right - pad, card.top + 66 * s);
+    const std::wstring sep = options_.titleSep.empty() ? L" " : options_.titleSep;
+    const std::wstring titleText = [&] {
+        if (item.n.sourceTitle.empty())
+            return item.n.chat;
+        if (options_.titlePos == 0)
+            return item.n.sourceTitle + sep + item.n.chat;
+        if (options_.titlePos == 1)
+            return item.n.chat + sep + item.n.sourceTitle;
+        if (options_.titlePos == 2 && item.n.chat == L"\u5fae\u4fe1\u901a\u77e5")
+            return item.n.sourceTitle; // 通用卡的「微信通知」→ 来源标题
+        return item.n.chat;            // 真实消息的会话名不动
+    }();
+    if (textBrush && p.fTitle && !titleText.empty()) {
+        ComPtr<IDWriteTextLayout> layout;
+        p.dwrite->CreateTextLayout(titleText.c_str(), UINT32(titleText.size()), p.fTitle.Get(), titleRect.right - titleRect.left,
+                                   titleRect.bottom - titleRect.top, layout.GetAddressOf());
+        if (layout) {
+            ComPtr<IDWriteInlineObject> sign;
+            p.dwrite->CreateEllipsisTrimmingSign(p.fTitle.Get(), sign.GetAddressOf());
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            layout->SetTrimming(&trimming, sign.Get());
+            rt->DrawTextLayout(D2D1::Point2F(titleRect.left, titleRect.top), layout.Get(), textBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    // 正文（最多两行，超出省略）
+    const D2D1_RECT_F bodyRect = D2D1::RectF(card.left + pad, card.top + 68 * s, card.right - pad, card.top + cardH - 12 * s);
+    if (subBrush && p.fBody && !item.n.summary.empty()) {
+        ComPtr<IDWriteTextLayout> layout;
+        p.dwrite->CreateTextLayout(item.n.summary.c_str(), UINT32(item.n.summary.size()), p.fBody.Get(), bodyRect.right - bodyRect.left,
+                                   bodyRect.bottom - bodyRect.top, layout.GetAddressOf());
+        if (layout) {
+            ComPtr<IDWriteInlineObject> sign;
+            p.dwrite->CreateEllipsisTrimmingSign(p.fBody.Get(), sign.GetAddressOf());
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            layout->SetTrimming(&trimming, sign.Get());
+            rt->DrawTextLayout(D2D1::Point2F(bodyRect.left, bodyRect.top), layout.Get(), subBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    const HRESULT hr = rt->EndDraw();
+    if (FAILED(hr)) {
+        Log(L"card: EndDraw 失败 0x%08X", unsigned(hr));
+        return;
+    }
+    item.canvas.Fade(item.alpha);
+    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow));
+    if (!IsWindowVisible(item.hwnd))
+        ShowWindow(item.hwnd, SW_SHOWNOACTIVATE);
+}
+
+void ToastHost::PaintMac(Item& item)
+{
+    Painter& p = *painter_;
+    if (!p.EnsureFormats(scale_) || !p.d2d)
+        return;
+    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH))
+        return;
+
+    ID2D1DCRenderTarget* rt = item.canvas.rt.Get();
+    const float s = scale_;
+    const float shadow = float(int(std::lround(kShadowMac * s)));
+    const float cardW = float(item.cardW), cardH = float(item.cardH);
+    const D2D1_RECT_F card = D2D1::RectF(shadow, shadow, shadow + cardW, shadow + cardH);
+    // 胶囊卡高度只到 68，圆角上限按半高清出来，滑到 60 就是标准胶囊
+    const float radius =
+        std::min(std::clamp(float(options_.radius), 0.0f, 60.0f) * s, std::min(cardW, cardH) / 2.0f);
+    const float alpha = std::clamp(options_.opacity, 0, 100) / 100.0f;
+
+    rt->BeginDraw();
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+    // 背景：和普通卡片共用一套投影 / 配色 / 描边，四角改连续曲率圆角。
+    ComPtr<ID2D1SolidColorBrush> brush;
+    rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush.GetAddressOf());
+    // 必须等卡片滑到最终位置再截背景：滑入途中 item.y 还停在「最新一张」的位置，
+    // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
+    if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
+        item.blurTried = true;
+        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_},
+                                      int(std::lround(item.x)) - int(shadow),
+                                      int(std::lround(item.yTarget)) - int(shadow),
+                                      item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
+    }
+    if (item.bgBlur)
+        rt->DrawBitmap(item.bgBlur.Get(), D2D1::RectF(0, 0, float(item.pageW), float(item.pageH)), 1.0f,
+                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // 胶囊卡与普通卡共用同一个换算：30% = 出厂强度
+    DrawCardBackground(rt, card, radius, item.dark, s, alpha, true, ShadowBoost(options_.shadow));
+
+    // 左侧头像：显示 36 DIP（×DPI）；抓取的头像按源尺寸保存（高 DPI 下更大），这里高质量缩小显示
+    const float iconSize = 36 * s;
+    const float iconLeft = card.left + 16 * s;
+    const float iconTop = card.top + (cardH - iconSize) / 2;
+    const D2D1_RECT_F iconRect = D2D1::RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
+    if (!item.iconTried) {
+        item.iconTried = true;
+        // 来源自定义图片优先，其次会话头像，再程序图标，最后微信 exe 图标。
+        const std::wstring avatar = AvatarFor(item.n.chat);
+        if (!item.n.sourceImage.empty())
+            item.icon = p.LoadImageFile(item.n.sourceImage, rt);
+        if (!item.icon && !avatar.empty())
+            item.icon = p.LoadImageFile(avatar, rt);
+        if (!item.icon)
+            item.icon = p.LoadOwn(rt);
+        if (!item.icon)
+            item.icon = p.Load(item.n.exe, rt);
+    }
+    if (item.icon) {
+        p.DrawSmooth(rt, item.icon.Get(), iconRect, 10 * s);
+    } else if (brush) {
+        // 兜底：绿色圆角方块 + 白色双气泡，仍是微信观感
+        brush->SetColor(D2D1::ColorF(0x07 / 255.0f, 0xC1 / 255.0f, 0x60 / 255.0f, 1.0f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(iconRect, 10 * s, 10 * s), brush.Get());
+        ComPtr<ID2D1SolidColorBrush> wb;
+        rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.96f), wb.GetAddressOf());
+        if (wb) {
+            const float cx = iconRect.left + iconSize * 0.5f, cy = iconRect.top + iconSize * 0.52f;
+            const float rx = iconSize * 0.30f, ry = iconSize * 0.26f;
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - iconSize * 0.12f, cy - iconSize * 0.05f), rx, ry), wb.Get());
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + iconSize * 0.14f, cy + iconSize * 0.09f), rx * 0.86f, ry * 0.86f),
+                            wb.Get());
+        }
+    }
+
+    // 「随背景」：文字颜色按通知的实际背景来定（亮底黑字、暗底白字）
+    const bool inkDark =
+        options_.theme == 3
+            ? AdaptiveInkDark(desk_, deskX_, deskY_, deskW_, deskH_, int(std::lround(item.x)),
+                              int(std::lround(item.y)), item.cardW, item.cardH, item.dark, options_.opacity)
+            : !item.dark;
+    const D2D1_COLOR_F textColor =
+        inkDark ? D2D1::ColorF(0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f, 1.0f)
+                : D2D1::ColorF(0xF4 / 255.0f, 0xF4 / 255.0f, 0xF4 / 255.0f, 1.0f);
+    const D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
+    const float textLeft = iconRect.right + 14 * s;
+    // 右上角要放时间 / 「不再提醒」，文字不许压到这一格下面。
+    RECT rcClose{}, rcMute{};
+    HotZones(item, rcClose, rcMute);
+    const D2D1_RECT_F closeRect =
+        D2D1::RectF(float(rcClose.left), float(rcClose.top), float(rcClose.right), float(rcClose.bottom));
+    const D2D1_RECT_F muteRect = D2D1::RectF(float(rcMute.left), float(rcMute.top), float(rcMute.right), float(rcMute.bottom));
+    // 时间/「不再提醒」在中间一列，标题要让开；正文独占整行（见下方 bodyWidth）。
+    const float textRight = std::min(card.right - 16 * s, muteRect.left - 8 * s);
+    const float titleWidth = textRight - textLeft;
+    // 右上角那一格（时间 / 不再提醒）统一画法：水平按这一格对齐，垂直与标题同一行。
+    // DWrite 顶部有前导（metrics.top），要减掉才是光学居中。
+    auto drawCorner = [&](const wchar_t* text, UINT32 len, IDWriteTextFormat* fmt, D2D1_COLOR_F color,
+                          DWRITE_TEXT_ALIGNMENT align, float centerY, float left, float width) {
+        if (!fmt || !text || len == 0)
+            return;
+        ComPtr<IDWriteTextLayout> lay;
+        p.dwrite->CreateTextLayout(text, len, fmt, width, 26 * s, lay.GetAddressOf());
+        if (!lay)
+            return;
+        lay->SetTextAlignment(align);
+        lay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TEXT_METRICS m{};
+        lay->GetMetrics(&m);
+        const float y = centerY - m.height / 2 - m.top;
+        ComPtr<ID2D1SolidColorBrush> br;
+        rt->CreateSolidColorBrush(color, br.GetAddressOf());
+        if (br)
+            rt->DrawTextLayout(D2D1::Point2F(left, y), lay.Get(), br.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    };
+    // 两行按实际文本度量垂直居中：不再用写死的偏移，字号一改就会偏。
+    // 参与居中的是标题行高 + 行间距 + 正文行高，结果对齐图标中心（= 卡片中心）。
+    ComPtr<ID2D1SolidColorBrush> titleBrush, subBrush;
+    rt->CreateSolidColorBrush(textColor, titleBrush.GetAddressOf());
+    rt->CreateSolidColorBrush(subColor, subBrush.GetAddressOf());
+
+    ComPtr<IDWriteTextLayout> titleLayout, bodyLayout;
+    // 显示位置：0=会话前 来源 会话名；1=会话后 会话名 来源（中间用全局分隔符）；2=标题栏（胶囊没有标题栏，不显示）；3=时间旁
+    const std::wstring macSep = options_.titleSep.empty() ? L" " : options_.titleSep;
+    const std::wstring macTitleText = [&] {
+        if (item.n.sourceTitle.empty())
+            return item.n.chat;
+        if (options_.titlePos == 0)
+            return item.n.sourceTitle + macSep + item.n.chat;
+        if (options_.titlePos == 1)
+            return item.n.chat + macSep + item.n.sourceTitle;
+        return item.n.chat;
+    }();
+    // 显示位置 = 时间旁 时：标题行右侧要给灰字让位，标题布局宽度先收缩
+    const bool tagByTime = options_.titlePos == 3 && !item.n.sourceTitle.empty();
+    const float titleAvailW =
+        tagByTime ? std::max(40 * s, titleWidth - (float(item.n.sourceTitle.size()) * 12 * s + 10 * s)) : titleWidth;
+    if (p.fMacTitle && !macTitleText.empty()) {
+        p.dwrite->CreateTextLayout(macTitleText.c_str(), UINT32(macTitleText.size()), p.fMacTitle.Get(),
+                                   titleAvailW, 30 * s, titleLayout.GetAddressOf());
+        if (titleLayout) {
+            ComPtr<IDWriteInlineObject> sign;
+            p.dwrite->CreateEllipsisTrimmingSign(p.fMacTitle.Get(), sign.GetAddressOf());
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            titleLayout->SetTrimming(&trimming, sign.Get());
+        }
+    }
+    if (p.fMacBody && !item.n.summary.empty()) {
+        // 正文最多显示 20 个字，超长截断补省略号。
+        // 正文独占整行宽（时间/×都在标题行，正文行下方无遮挡），否则 13px 字号只装得下 13 个字。
+        const float bodyWidth = card.right - 16 * s - textLeft;
+        std::wstring body = item.n.summary;
+        if (body.size() > 20)
+            body = body.substr(0, 20) + L"\u2026";
+        p.dwrite->CreateTextLayout(body.c_str(), UINT32(body.size()), p.fMacBody.Get(),
+                                   bodyWidth, 26 * s, bodyLayout.GetAddressOf());
+        if (bodyLayout) {
+            ComPtr<IDWriteInlineObject> sign;
+            p.dwrite->CreateEllipsisTrimmingSign(p.fMacBody.Get(), sign.GetAddressOf());
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            bodyLayout->SetTrimming(&trimming, sign.Get());
+        }
+    }
+
+    float th = 0, bh = 0, tTop = 0, bTop = 0;
+    // DWrite 会在布局顶部留一段前导（雅黑约 5.5px），metrics.top 就是它。
+    // 居中要用「去掉前导的行高」，画的时候再把前导减掉，否则整块会偏低 5~6px。
+    if (titleLayout) {
+        DWRITE_TEXT_METRICS m{};
+        titleLayout->GetMetrics(&m);
+        th = m.height;
+        tTop = m.top;
+    }
+    if (bodyLayout) {
+        DWRITE_TEXT_METRICS m{};
+        bodyLayout->GetMetrics(&m);
+        bh = m.height;
+        bTop = m.top;
+    }
+    const float lineGap = 1 * s;
+    const float blockH = th + (th > 0 && bh > 0 ? lineGap : 0) + bh;
+    const float textTop = card.top + (cardH - blockH) / 2;
+    if (titleLayout && titleBrush)
+        rt->DrawTextLayout(D2D1::Point2F(textLeft, textTop - tTop), titleLayout.Get(), titleBrush.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (bodyLayout && subBrush)
+        rt->DrawTextLayout(D2D1::Point2F(textLeft, textTop + th + lineGap - bTop), bodyLayout.Get(), subBrush.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+    // 右上角：默认时间，悬停换成「不再提醒」+ 关闭。
+    // 这一格与标题行同一水平线：取标题行墨迹的光学中心（layout 高含字体前导 tTop，墨迹顶= textTop，
+    // 墨迹高 ≈ th - tTop，中心 = textTop + (th - tTop)/2；用全高 th/2 会比标题墨迹中心低 ~2.7px）。
+    const float cornerY = textTop + (th - tTop) / 2;
+    item.cornerY = cornerY; // HotZones 据此把 × 热区垂直对齐到标题行
+    if (item.hover) {
+        // 「不再提醒」只留文字，不再铺灰色胶囊底；悬停这一块时字色加深做反馈。
+        if (!item.n.chat.empty()) {
+            const std::wstring label = L"\u4e0d\u518d\u63d0\u9192";
+            drawCorner(label.c_str(), UINT32(label.size()), p.fSmall.Get(),
+                       inkDark ? D2D1::ColorF(0, 0, 0, item.muteHover ? 0.88f : 0.52f)
+                               : D2D1::ColorF(1, 1, 1, item.muteHover ? 0.95f : 0.66f),
+                       DWRITE_TEXT_ALIGNMENT_CENTER, cornerY, float(muteRect.left),
+                       float(muteRect.right - muteRect.left));
+        }
+
+        ComPtr<ID2D1SolidColorBrush> hb;
+        rt->CreateSolidColorBrush(inkDark ? D2D1::ColorF(0, 0, 0, 0.06f) : D2D1::ColorF(1, 1, 1, 0.10f), hb.GetAddressOf());
+        if (hb) {
+            if (item.closeHover)
+                rt->FillRoundedRectangle(D2D1::RoundedRect(closeRect, 4 * s, 4 * s), hb.Get());
+            hb->SetColor(inkDark ? D2D1::ColorF(0, 0, 0, 0.80f) : D2D1::ColorF(1, 1, 1, 0.92f));
+            ComPtr<IDWriteTextLayout> gl;
+            p.dwrite->CreateTextLayout(L"\uE711", 1, p.fGlyph.Get(), closeRect.right - closeRect.left,
+                                       closeRect.bottom - closeRect.top, gl.GetAddressOf());
+            if (gl)
+                rt->DrawTextLayout(D2D1::Point2F(closeRect.left, closeRect.top), gl.Get(), hb.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    } else if (p.fTime) {
+        // 时间右对齐到 × 按钮左边（悬停时 × 出现在同一位置），垂直居中于卡片。
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t clock[16]{};
+        swprintf_s(clock, L"%02u:%02u", st.wHour, st.wMinute);
+        float clockW = 0;
+        {
+            ComPtr<IDWriteTextLayout> cl;
+            p.dwrite->CreateTextLayout(clock, UINT32(wcslen(clock)), p.fTime.Get(), 200 * s, 26 * s, cl.GetAddressOf());
+            if (cl) {
+                DWRITE_TEXT_METRICS tm{};
+                cl->GetMetrics(&tm);
+                clockW = tm.widthIncludingTrailingWhitespace;
+            }
+        }
+        drawCorner(clock, UINT32(wcslen(clock)), p.fTime.Get(),
+                   inkDark ? D2D1::ColorF(0, 0, 0, 0.42f) : D2D1::ColorF(1, 1, 1, 0.55f),
+                   DWRITE_TEXT_ALIGNMENT_TRAILING, cornerY, float(muteRect.left),
+                   float(closeRect.left - muteRect.left));
+        // 显示位置 = 时间旁：来源标题灰色小字紧贴时间字形左缘（时间右对齐到 × 左侧）
+        if (tagByTime) {
+            const float timeLeft = closeRect.left - clockW;
+            drawCorner(item.n.sourceTitle.c_str(), UINT32(item.n.sourceTitle.size()), p.fSmall.Get(), subColor,
+                       DWRITE_TEXT_ALIGNMENT_TRAILING, cornerY, textLeft,
+                       std::max(30 * s, std::max(0.0f, timeLeft - 6 * s - textLeft)));
+        }
+    }
+
+    const HRESULT hr = rt->EndDraw();
+    if (FAILED(hr)) {
+        Log(L"card: Mac EndDraw 失败 0x%08X", unsigned(hr));
+        return;
+    }
+    item.canvas.Fade(item.alpha);
+    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow));
+    if (!IsWindowVisible(item.hwnd))
+        ShowWindow(item.hwnd, SW_SHOWNOACTIVATE);
+}
+
+LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    auto* item = reinterpret_cast<Item*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!item)
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    ToastHost& host = Get();
+    switch (msg) {
+    case WM_KEYDOWN: {
+        // 测试卡自己接收方向键：鼠标点过卡片后焦点从面板转到这里，方向键不能断。
+        // 与 Panel::OnKey 同一套步长（Shift = 1px，默认 10px），只认自定义位置的测试卡。
+        if (item->drag && host.options_.customPos) {
+            const int step = (GetKeyState(VK_SHIFT) < 0) ? 1 : 10;
+            int dx = 0, dy = 0;
+            switch (wParam) {
+            case VK_LEFT: dx = -step; break;
+            case VK_RIGHT: dx = step; break;
+            case VK_UP: dy = -step; break;
+            case VK_DOWN: dy = step; break;
+            default: break;
+            }
+            if (dx || dy) {
+                host.MoveTestCardBy(dx, dy);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        // 「自定义位置」的测试卡：按住左键拖到任意位置，松手记住。×/不再提醒 按钮不参与拖动。
+        if (item->drag && host.options_.customPos) {
+            // 卡片是 WS_EX_NOACTIVATE，鼠标点击不会自动给它键盘焦点；不抢焦点的话
+            // 方向键仍发给设置面板，一旦面板失焦（点了别处）就移动不了。这里显式把焦点设到卡片。
+            SetFocus(hwnd);
+            RECT close{}, mute{};
+            host.HotZones(*item, close, mute);
+            const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
+            const bool inBtn = (px >= close.left && px <= close.right && py >= close.top && py <= close.bottom) ||
+                               (px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom);
+            if (!inBtn) {
+                item->dragging = true;
+                item->dragMoved = false;
+                // 位移基准用屏幕绝对坐标：窗口会跟着卡片一起动，窗口相对坐标会形成
+                // 「窗口追上光标 → dx 塌缩 → 卡片回弹起点」的振荡（拖动跳动根源）。
+                GetCursorPos(&item->dragStartCursor);
+                item->dragStartX = item->x;
+                item->dragStartY = item->y;
+                SetCapture(hwnd);
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (item->dragging) {
+            POINT cur{};
+            float dx = 0, dy = 0;
+            if (GetCursorPos(&cur)) {
+                dx = float(cur.x - item->dragStartCursor.x);
+                dy = float(cur.y - item->dragStartCursor.y);
+            }
+            if (!item->dragMoved && dx * dx + dy * dy > 16.0f)
+                item->dragMoved = true; // 4px 阈值：过了才算拖动，否则松手仍按点击处理
+            if (item->dragMoved) {
+                // clamp 到光标所在显示器的工作区，卡片完整留在屏幕内
+                RECT mw{};
+                if (HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST)) {
+                    MONITORINFO mi{sizeof(mi)};
+                    if (GetMonitorInfoW(mon, &mi))
+                        mw = mi.rcWork;
+                }
+                if (!mw.right && !mw.bottom)
+                    host.WorkArea(mw);
+                const int pad = int(std::lround(4 * item->s));
+                float nx = item->dragStartX + dx;
+                float ny = item->dragStartY + dy;
+                nx = std::clamp(nx, float(mw.left + pad), float(std::max(mw.left + pad, mw.right - item->cardW - pad)));
+                ny = std::clamp(ny, float(mw.top + pad), float(std::max(mw.top + pad, mw.bottom - item->cardH - pad)));
+                item->x = nx;
+                item->y = ny;
+                item->yTarget = ny; // 拖动时冻结滑入动画
+                // 卡片位图内容与位置无关：拖动只搬窗口（SetWindowPos），不重绘。
+                // 每次移动都全量重绘（毛玻璃采样 + D2D 重画 + UpdateLayeredWindow）会跟不上光标，是卡顿根源。
+                const float shadow = float(int(std::lround((host.options_.style == 1 ? kShadowMac : kShadow) * item->s)));
+                SetWindowPos(hwnd, nullptr, int(std::lround(nx - shadow)), int(std::lround(ny - shadow)), 0, 0,
+                             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOREDRAW);
+            }
+            host.Tick();
+            return 0;
+        }
+        if (!item->hover) {
+            item->hover = true;
+            item->needPaint = true;
+        }
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        RECT close{}, mute{};
+        host.HotZones(*item, close, mute);
+        const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
+        const bool inClose = px >= close.left && px <= close.right && py >= close.top && py <= close.bottom;
+        const bool inMute = px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom;
+        if (inClose != item->closeHover || inMute != item->muteHover) {
+            item->closeHover = inClose;
+            item->muteHover = inMute;
+            item->needPaint = true;
+        }
+        host.Tick();
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        item->hover = false;
+        item->closeHover = false;
+        item->muteHover = false;
+        item->needPaint = true;
+        host.Tick();
+        return 0;
+    case WM_LBUTTONUP: {
+        // 拖动收尾：真拖动过 = 把卡片左上角写回配置（自定义位置）；原地抬起 = 按点击处理
+        if (item->dragging) {
+            const bool moved = item->dragMoved;
+            item->dragging = false;
+            item->dragMoved = false;
+            ReleaseCapture(); // 会触发 WM_CAPTURECHANGED，标志已清完
+            if (moved) {
+                const int fx = int(std::lround(item->x)), fy = int(std::lround(item->y));
+                Log(L"card: 自定义位置 → (%d,%d)", fx, fy);
+                // 松手后再抢一次焦点：ReleaseCapture 可能把焦点交还原窗口，
+                // 确保后续方向键仍进卡片自己的 WM_KEYDOWN。
+                SetFocus(hwnd);
+                item->needPaint = true; // 落点重绘一次：墨色/背景与最终位置同步
+                host.Tick();
+                // 与方向键微调同理：只更新锚点+写配置，不触发 Relayout 连累正常卡。
+                host.options_.customX = fx;
+                host.options_.customY = fy;
+                if (host.posHandler_)
+                    host.posHandler_(fx, fy);
+                return 0;
+            }
+        }
+        RECT close{}, mute{};
+        host.HotZones(*item, close, mute);
+        const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
+        const bool inClose = px >= close.left && px <= close.right && py >= close.top && py <= close.bottom;
+        const bool inMute = px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom;
+        Log(L"card: 点击 (%d,%d) 关闭=%d 不再提醒=%d", int(px), int(py), int(inClose), int(inMute));
+        if (inMute) {
+            const std::wstring chat = item->n.chat;
+            host.Dismiss(*item);
+            if (host.muteHandler_ && !chat.empty())
+                host.muteHandler_(chat);
+        } else if (inClose) {
+            host.Dismiss(*item);
+        } else {
+            ActivateWeChat(item->n.pid);
+            // 「点击通知时」行为（规则页设置）：默认跳转到微信会话窗口；独立窗口 = 双击语义。
+            // 两种模式找不到会话行都静默退回「只打开微信」。
+            wcn::LocateWeChatSession(item->n.pid, item->n.chat,
+                                     host.options_.clickOpen == kClickOpenIndep);
+            host.Dismiss(*item);
+        }
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (item->dragging) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            return TRUE;
+        }
+        SetCursor(LoadCursorW(nullptr, (item->closeHover || item->muteHover) ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+    case WM_CAPTURECHANGED:
+        // 拖动被系统打断（切换窗口等）：放弃这次拖动，位置等下次 Relayout 自然归位
+        item->dragging = false;
+        item->dragMoved = false;
+        return 0;
+    case WM_NCHITTEST:
+        return HTCLIENT;
+    case WM_ERASEBKGND:
+        return 1;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK ToastHost::EngineProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    ToastHost& host = Get();
+
+    // explorer 重启 / 睡眠唤醒后任务栏会重建，托盘图标连同任务栏一起消失，必须由程序重新 NIM_ADD。
+    // 系统把这个消息「同步广播」给所有顶层窗口的窗口过程（SendMessageTimeout），根本不进 GetMessage 队列，
+    // 所以之前写在主循环里的判断永远收不到。必须在这里接住。
+    static const UINT taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    if (taskbarCreatedMsg && msg == taskbarCreatedMsg) {
+        Log(L"card: TaskbarCreated，重新注册托盘图标");
+        if (host.taskbarResetHandler_)
+            host.taskbarResetHandler_();
+        return 0;
+    }
+
+    switch (msg) {
+    case WM_TIMER:
+        if (wParam == 1)
+            host.Tick();
+        return 0;
+    case WM_APP + 1: {
+        std::unique_ptr<Notice> notice(reinterpret_cast<Notice*>(lParam));
+        if (notice)
+            host.Show(std::move(*notice));
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        host.ApplyTheme();
+        return 0;
+    case kTrayCallback: {
+        // 这条消息可能是外壳同步发给我们的（在 GetMessage 里就派发到这儿了），
+        // 这里立刻返回、另投一条给主循环，避免把外壳的 UI 线程堵在等菜单上。
+        // 鼠标移动会刷屏，只有点击类消息才值得转发。
+        const UINT ev = LOWORD(lParam);
+        if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU || ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK ||
+            ev == NIN_SELECT || ev == NIN_KEYSELECT)
+            PostMessageW(hwnd, kTrayForward, wParam, lParam);
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace wcn

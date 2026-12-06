@@ -1,0 +1,38 @@
+# Build outputs
+build/
+dist/
+out/
+CMakeFiles/
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.tlog
+*.idb
+
+# Binaries
+*.exe
+*.dll
+*.msi
+*.tmp
+
+# Backups & temp
+backup/
+*.bak
+*.old
+*_fixed.*
+*.swp
+
+# IDE / editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

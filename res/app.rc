@@ -1,0 +1,38 @@
+#include "../src/resource.h"
+
+// exe 图标：资源管理器/任务栏用这个。
+IDI_APPICON ICON "wechatnotify_fixed.ico"
+
+// 打赏页二维码：内嵌 PNG（打赏页从 RCDATA 解码，exe 单文件即可分发）
+IDR_DONATE_PNG RCDATA "donate_qr.png"
+
+// 版本信息：让属性页看起来像个正经程序。
+// 注意资源名必须是数字 1：写成 VS_VERSION_INFO 会变成「字符串名资源」，
+// GetFileVersionInfo / 属性页都找不到，只剩字节躺在 exe 里。
+LANGUAGE 0x804, 0x2
+1 VERSIONINFO
+FILEVERSION 2,3,0,0
+PRODUCTVERSION 2,3,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "FileDescription", "WeChatNotify"
+            VALUE "FileVersion", "2.3"
+            VALUE "InternalName", "WeChatNotify"
+            VALUE "OriginalFilename", "WeChatNotify.exe"
+            VALUE "ProductName", "WeChatNotify"
+            VALUE "ProductVersion", "2.3"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
