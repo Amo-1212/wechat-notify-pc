@@ -1,7 +1,7 @@
 # WeChatNotify 微信消息提醒通知
 
 ![WeChatNotify 通知效果](res/frame1.png)
-![WeChatNotify 通知效果](/通知效果.png)
+![WeChatNotify 通知效果](/通知风格.png)
 
 
 只读微信会话列表的桌面通知工具：来消息弹卡片，点卡片直接跳到对应会话。  
