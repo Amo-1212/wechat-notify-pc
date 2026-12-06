@@ -127,7 +127,7 @@
 
 - 参考了[atrium-desktop](https://github.com/wynter-yaxley/atrium-desktop)实现微信通知的方式 @wynter-yaxley  
   
-- 参考了[BetterWX](https://github.com/zetaloop/BetterWX).实现强制开微信无障碍读取 @zetaloop  
+- 参考了[BetterWX](https://github.com/zetaloop/BetterWX)实现强制开微信无障碍读取 @zetaloop  
   
 
 ## 更新日志
@@ -204,4 +204,8 @@ v2.3新增：会话中的内容/多开通知开关
 - 
 v2.3.1修复：自定义通知位置弹出方向问题
 - 来可以按屏幕位置来判断朝上或朝下弹出
+
+v2.3.2修复：头像页面滚动读取/会话列表
+- 头像列表在微信滑动列表后可以正常读取了
+- 会话列表删除搜索文本后能自动恢复列表了
   
