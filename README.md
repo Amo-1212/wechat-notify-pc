@@ -7,7 +7,6 @@
 
 ## 工作原理
 微信自己不发 Windows 通知。
-
 它的主窗口是 Qt 的 QWindowIcon，会话列表每一行是mmui::ChatSessionCell，
 经 UI Automation 能读到：会话名、[N条] 未读数、最新消息摘要、消息免打扰。
 
