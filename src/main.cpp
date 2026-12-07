@@ -136,6 +136,7 @@ struct Config {
     bool muteKwNotify = false;  // mute_kw_notify：「触发会话中的内容时会提醒」。不显示名单绝对屏蔽的唯一破例：
                                 // 开启后名单里的会话若消息内容命中 watch_keywords 仍弹卡
     bool flashGrab = false;     // 1 = 收到任务栏闪烁立即抢读（聊天窗开着时抢在微信清零未读之前），默认关
+    bool cardAvatarBtn = false; // card_avatar_btn：通知卡片悬停时显示「获取头像」按钮（在「不再提醒」左边）
     bool pollEnabled = true;    // poll_enabled：1 = 定时读微信会话列表；0 = 只留闪烁秒读
     int pollSeconds = 2;        // poll_seconds：定时读取间隔（秒，1–60）
     std::vector<std::wstring> muteChats;  // 指定不显示通知的会话（按会话名匹配）
@@ -325,6 +326,7 @@ Config LoadConfig()
     cfg.watchOnly = ReadInt(text, L"watch_only", 0) != 0;
     cfg.muteKwNotify = ReadInt(text, L"mute_kw_notify", 0) != 0;
     cfg.flashGrab = ReadInt(text, L"flash_grab", 0) != 0;
+    cfg.cardAvatarBtn = ReadInt(text, L"card_avatar_btn", 0) != 0;
     cfg.pollEnabled = ReadInt(text, L"poll_enabled", 1) != 0;
     cfg.pollSeconds = std::clamp(ReadInt(text, L"poll_seconds", cfg.pollSeconds), 1, 60);
     cfg.myNames = wcn::SplitChatNames(ReadStr(text, L"my_names"));
@@ -672,6 +674,7 @@ void SaveConfig(const Config& cfg)
     text = Upsert(text, L"watch_only", cfg.watchOnly ? L"1" : L"0");
     text = Upsert(text, L"mute_kw_notify", cfg.muteKwNotify ? L"1" : L"0");
     text = Upsert(text, L"flash_grab", cfg.flashGrab ? L"1" : L"0");
+    text = Upsert(text, L"card_avatar_btn", cfg.cardAvatarBtn ? L"1" : L"0");
     text = Upsert(text, L"poll_enabled", cfg.pollEnabled ? L"1" : L"0");
     text = Upsert(text, L"poll_seconds", std::to_wstring(cfg.pollSeconds));
     text = Upsert(text, L"my_names", wcn::JoinChatNames(cfg.myNames));
@@ -1438,6 +1441,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         o.titlePos = cfg.sourceTitlePos;
         o.titleSep = cfg.sourceSep;
         o.clickOpen = cfg.clickOpen;
+        o.avatarBtn = cfg.cardAvatarBtn;
         o.customPos = cfg.customPos;
         o.customX = cfg.customX;
         o.customY = cfg.customY;
@@ -1736,6 +1740,59 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         host.Show(n);
     });
 
+    // 卡片上「获取头像」（规则页开关）：先按通知所属 pid 跳转到该会话，清掉未读红点后再抓头像并绑定。
+    // 单击会话会把它标为已读——这是避免把红点截进头像的前提；找不到会话行时退回原抓取。
+    host.SetAvatarHandler([&](const std::wstring& chat, unsigned long pid) {
+        if (pid) {
+            wcn::Log(L"avatar: 抓取前跳转会话 [%s] pid=%lu", chat.c_str(), pid);
+            wcn::ActivateWeChat(pid);
+            wcn::LocateWeChatSession(pid, chat); // 单击语义，等同「点击通知时」默认行为
+            Sleep(200);                         // 等微信把列表里的未读红点清掉
+        }
+        std::wstring path;
+        bool redDot = false;
+        int fail = wcn::GrabFailNone;
+        auto grab = [&] {
+            path.clear();
+            redDot = false;
+            fail = wcn::GrabFailNone;
+            return wcn::GrabChatAvatar(chat, path, &redDot, &fail);
+        };
+        bool ok = grab();
+        if (ok && redDot) {
+            // 跳转后红点还在（微信清角标慢一拍）：再等 0.5 秒重抓一次并覆盖。
+            wcn::Log(L"avatar: 跳转后仍有红点，0.5 秒后重抓 [%s]", chat.c_str());
+            Sleep(500);
+            ok = grab();
+        }
+        wcn::Notice n;
+        n.chat = L"微信通知";
+        if (ok && !path.empty()) {
+            const auto it = std::ranges::find_if(cfg.avatars, [&](const auto& kv) {
+                return _wcsicmp(kv.first.c_str(), chat.c_str()) == 0;
+            });
+            if (it != cfg.avatars.end())
+                it->second = path;
+            else
+                cfg.avatars.emplace_back(chat, path);
+            SaveAvatars(cfg);
+            host.SetAvatars(cfg.notifyAvatar ? cfg.avatars : std::vector<std::pair<std::wstring, std::wstring>>());
+            n.summary = redDot
+                            ? L"已获取「" + chat + L"」的头像，但角上还带红点，建议清掉未读后重抓。"
+                            : L"已获取「" + chat + L"」的头像，这张卡片以后就用它。";
+        } else {
+            const wchar_t* why = fail == wcn::GrabFailNoWindow ? L"微信窗口不可见"
+                                 : fail == wcn::GrabFailCovered ? L"头像被窗口挡住"
+                                 : fail == wcn::GrabFailProtected ? L"微信不提供头像接口"
+                                                                 : L"抓取失败";
+            n.summary = std::wstring(L"没抓到「") + chat + L"」的头像：" + why +
+                        L"。可在 设置 → 会话头像 里手动挑图。";
+        }
+        n.exe = wcn::FindWeChatExe();
+        host.Show(n);
+        wcn::Log(L"avatar: 卡片获取头像 %s → %d（%s）", chat.c_str(), int(ok), n.summary.c_str());
+    });
+
     auto openSettings = [&] {
         wcn::AppSettings current;
         current.render = cfg.render;
@@ -1768,6 +1825,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         current.pollEnabled = cfg.pollEnabled;
         current.pollSeconds = cfg.pollSeconds;
         current.flashGrab = cfg.flashGrab;
+        current.cardAvatarBtn = cfg.cardAvatarBtn;
         current.pauseOnHover = cfg.pauseOnHover;
         current.blockOfficial = cfg.blockOfficial;
         current.readyCard = cfg.readyCard;
@@ -1828,6 +1886,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 cfg.pollEnabled = v.pollEnabled;
                 cfg.pollSeconds = v.pollSeconds;
                 cfg.flashGrab = v.flashGrab;
+                cfg.cardAvatarBtn = v.cardAvatarBtn;
                 cfg.pauseOnHover = v.pauseOnHover;
                 cfg.blockOfficial = v.blockOfficial;
                 cfg.readyCard = v.readyCard;

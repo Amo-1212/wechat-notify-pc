@@ -50,6 +50,7 @@ struct CardOptions {
     int customX = 0; // 自定义锚点：卡片视觉左上角（物理 px）；全 0 = 未拖过，先用 corner 锚点
     int customY = 0;
     bool pauseOnHover = true;
+    bool avatarBtn = false; // 卡片悬停时显示「获取头像」按钮（规则页开关，默认关）
 };
 
 class ToastHost {
@@ -81,6 +82,10 @@ public:
     using MuteHandler = std::function<void(const std::wstring&)>;
     void SetMuteHandler(MuteHandler handler) { muteHandler_ = std::move(handler); }
 
+    // 卡片上点「获取头像」时回调（会话名 + 通知所属微信 pid），由主程序先跳转会话再抓头像。
+    using AvatarHandler = std::function<void(const std::wstring&, unsigned long)>;
+    void SetAvatarHandler(AvatarHandler handler) { avatarHandler_ = std::move(handler); }
+
     // 「自定义位置」：拖动测试卡松手时回调（参数是卡片视觉左上角，物理像素），由主程序写进配置。
     using PosHandler = std::function<void(int, int)>;
     void SetPosHandler(PosHandler handler) { posHandler_ = std::move(handler); }
@@ -100,7 +105,8 @@ private:
     void Paint(Item& item);
     void PaintMac(Item& item);
     void Present(Item& item);
-    void HotZones(const Item& item, RECT& close, RECT& mute) const;
+    void HotZones(const Item& item, RECT& close, RECT& mute, RECT& avatar) const;
+    bool ShouldShowAvatarButton(const Item& item) const; // 已有头像/来源图片时不再显示抓取按钮
     bool WorkArea(RECT& out) const;
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK EngineProc(HWND, UINT, WPARAM, LPARAM);
@@ -112,6 +118,7 @@ private:
     std::vector<std::unique_ptr<Item>> items_;
     std::unique_ptr<Painter> painter_;
     MuteHandler muteHandler_;
+    AvatarHandler avatarHandler_;
     TaskbarResetHandler taskbarResetHandler_;
     PosHandler posHandler_;
     bool paused_ = false;

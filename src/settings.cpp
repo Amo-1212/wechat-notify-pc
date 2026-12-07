@@ -178,6 +178,7 @@ enum Hit {
     kListScroll,                 // 名单 / 头像页：列表滚动条（按住拖动）
     kOpenLocate,                 // 规则页「点击通知时」卡：跳转到微信会话窗口
     kOpenIndep,                  // 规则页「点击通知时」卡：显示独立会话窗口
+    kCardAvatarBtn,               // 规则页「提醒范围」卡第 6 行：通知卡片上显示「获取头像」按钮
 };
 
 // 滑块上下限：
@@ -537,6 +538,12 @@ const HelpTip* HelpFor(int hit, int mode = -1)
                                     L"默认关，避免正在聊天时被打扰。"};
     static const HelpTip tipAutostart{L"开机自启动",
                                       L"登录 Windows 后自动启动，只驻留托盘。"};
+    static const HelpTip tipCardAvatarBtn{L"卡片里可获取头像",
+                                          L"打开后，通知卡片上悬停会多出「获取头像」\n"
+                                          L"按钮（在「不再提醒」左边）。点一下自动\n"
+                                          L"抓取该会话在微信里的头像并绑定，卡片\n"
+                                          L"下次显示就用这张图。需微信窗口可见且\n"
+                                          L"头像没被别的窗口挡住。"};
     static const HelpTip tipKwBtn{L"添加关键词",
                                   L"点「添加」或回车立即保存。\n"
                                   L"「不显示」按包含；「超关注」要整名。"};
@@ -675,6 +682,7 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     case kSeconds: return &tipSeconds;
     case kCardsField: return &tipCards;
     case kAutostart: return &tipAutostart;
+    case kCardAvatarBtn: return &tipCardAvatarBtn;
     case kOpenConfig: return &tipOpenCfg;
     case kOpenLog: return &tipOpenLog;
     case kMore: return &tipMore;
@@ -876,7 +884,7 @@ struct Panel {
     D2D1_RECT_F rTab[kTabCount]{}; // 左侧 Tab（样式 / 隐私 / 头像 / 名单 / 规则）
     D2D1_RECT_F rListSeg[3]{}; // 名单页内分段（超关注 / 不显示 / 会话中的内容）
     // 更多设置选项页
-    D2D1_RECT_F rMore{}, rBack{}, rCards{}, rCorner[6]{}, rTog[18]{}, rAutoAdv{}, rMuteNav{},
+    D2D1_RECT_F rMore{}, rBack{}, rCards{}, rCorner[6]{}, rTog[18]{}, rAutoAdv{}, rCardAvatarBtn{}, rMuteNav{},
                 rWatchNav{}, rAvatarNav{}, rListCard{}, rMuteHit{}, rWatchHit{}, rAvatarHit{};
     D2D1_RECT_F rMyNamesCard{}, rMyNamesBox{}; // 我的昵称（my_names），输入框由 EDIT 子窗口实现
     D2D1_RECT_F rNotiCard{};                   // 样式页的「通知显示内容」卡（v2.1 从规则页挪来）
@@ -1545,7 +1553,7 @@ void Panel::Layout()
         // 这一页没有别的控件：其余矩形全部清空，避免上一页的命中残留
         rSec = rCards = rTest = rCustomPos = rMore = rMuteNav = rWatchNav = rAvatarNav = rKwCard =
             rKwBox = rKwBtn = rMuteCard = rCountCard = rCountField = rCountRefresh = rWatchOnly = rWatchCard =
-                rAutoAdv = D2D1::RectF(0, 0, 0, 0);
+                rAutoAdv = rCardAvatarBtn = D2D1::RectF(0, 0, 0, 0);
         rAvatarNote = rAvatarOpen = rAvatarAll = rAvatarClear = D2D1::RectF(0, 0, 0, 0);
         for (auto& r : rMode)
             r = D2D1::RectF(0, 0, 0, 0);
@@ -1650,7 +1658,7 @@ void Panel::Layout()
         // 其余页控件清空，避免命中残留
         rKwCard = rKwBox = rKwBtn = rCountCard = rCountField = rCountRefresh = rWatchOnly = rWatchCard =
             rAvatarNote = rAvatarOpen = rAvatarAll = rAvatarClear = rNotiCard = rMyNamesCard = rMyNamesBox =
-                rAutoAdv = D2D1::RectF(0, 0, 0, 0);
+                rAutoAdv = rCardAvatarBtn = D2D1::RectF(0, 0, 0, 0);
         rTog[3] = rTog[9] = rTog[13] = rTog[14] = D2D1::RectF(0, 0, 0, 0);
         for (auto& r : rMode) r = D2D1::RectF(0, 0, 0, 0);
         for (auto& r : rSeg) r = D2D1::RectF(0, 0, 0, 0);
@@ -1693,12 +1701,17 @@ void Panel::Layout()
         rTog[kTogFlash] = D2D1::RectF(right - kTogW, oY + 9 + gPitch + gPitch / 2 - kTogH / 2, right,
                                       oY + 9 + gPitch + gPitch / 2 + kTogH / 2);
 
-        // 卡 2：提醒范围（剩 5 项，前 5 项已搬到「通知」页）；行距 56 把整页撑满
-        const float bY = oY + gCardH + 8, rowPitch = 34, cardH = 9 + 5 * rowPitch + 9;
+        // 卡 2：提醒范围（剩 5 项，前 5 项已搬到「通知」页）+ 第 6 行「卡片里可获取头像」
+        const float bY = oY + gCardH + 8, rowPitch = 34, cardH = 9 + 6 * rowPitch + 9;
         for (int i = 0; i < 5; ++i) {
             const float rowY = bY + 9 + i * rowPitch;
             rTog[kRangeIdx[i]] = D2D1::RectF(right - kTogW, rowY + rowPitch / 2 - kTogH / 2, right,
                                              rowY + rowPitch / 2 + kTogH / 2);
+        }
+        {
+            const float rowY = bY + 9 + 5 * rowPitch;
+            rCardAvatarBtn = D2D1::RectF(right - kTogW, rowY + rowPitch / 2 - kTogH / 2, right,
+                                         rowY + rowPitch / 2 + kTogH / 2);
         }
 
         // 昵称卡在样式页；这里留空，别让上一页的 rTog[3]/rMyNames* 残留被命中
@@ -2603,6 +2616,8 @@ int Panel::HitTest(float x, float y) const
                 return kTog0 + i;
         if (InRect(rPollField, x, y))
             return kPollSeconds;
+        if (InRect(rCardAvatarBtn, x, y))
+            return kCardAvatarBtn;
         if (InRect(rAutoAdv, x, y))
             return kAutostart;
         if (InRect(rMyNamesBox, x, y))
@@ -2792,6 +2807,8 @@ int Panel::HitTestHelp(float x, float y) const
                 return kTog0 + i;
         if (band(rPollField, 10))
             return kPollSeconds;
+        if (band(rCardAvatarBtn, 10))
+            return kCardAvatarBtn;
         if (band(rAutoAdv, 10))
             return kAutostart;
         for (int i = 0; i < kSlideCount; ++i)
@@ -2902,6 +2919,7 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
     case kSegAuto:
     case kSegAdaptive: return D2D1::RectF(rSeg[0].left, rSeg[0].top, rSeg[3].right, rSeg[3].bottom);
     case kAutostart: return rAutoAdv;
+    case kCardAvatarBtn: return rCardAvatarBtn;
     case kOpenConfig: return rOpenCfg;
     case kOpenLog: return rOpenLog;
     case kMore: return rMore;
@@ -3398,8 +3416,8 @@ void Panel::Paint()
         DrawToggle(rTog[kTogFlash].left, (rTog[kTogFlash].top + rTog[kTogFlash].bottom) / 2, st.flashGrab, p,
                    off.Get());
 
-        // 卡 2：提醒范围（前 5 项已搬到「通知」页，这里剩 5 项）；行距 56 把整页撑满
-        const float bY = oY + gCardH + 8, rowPitch = 34, cardH = 9 + 5 * rowPitch + 9;
+        // 卡 2：提醒范围（前 5 项已搬到「通知」页，这里剩 5 项）+ 第 6 行「卡片里可获取头像」
+        const float bY = oY + gCardH + 8, rowPitch = 34, cardH = 9 + 6 * rowPitch + 9;
         drawCard(bY, cardH);
         const wchar_t* labels[5] = {L"启动时弹出提示卡", L"提醒已存在的未读", L"静音会话也会提醒", L"微信前台也会提醒",
                                     L"微信红包特别提醒"};
@@ -3410,6 +3428,8 @@ void Panel::Paint()
             DrawToggle(rTog[kRangeIdx[i]].left, (rTog[kRangeIdx[i]].top + rTog[kRangeIdx[i]].bottom) / 2, values[i], p,
                        off.Get());
         }
+        Text(L"卡片里可获取头像", cardX + 16, bY + 9 + 5 * rowPitch, 220, rowPitch, fBody.Get(), text.Get());
+        DrawToggle(rCardAvatarBtn.left, (rCardAvatarBtn.top + rCardAvatarBtn.bottom) / 2, st.cardAvatarBtn, p, off.Get());
 
         // 卡 3：开机自启动（放最下面）；单行文字占整卡，高 50 → 文字到卡边 16px
         const float cY = bY + cardH + 8;
@@ -4574,6 +4594,7 @@ void Panel::OnMouseMove(int px, int py)
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     const bool hand = hit == kClose || hit == kMore || hit == kBack || hit == kTest || hit == kCustomPos || hit == kAutostart ||
+                      hit == kCardAvatarBtn ||
                       hit == kOpenConfig || hit == kOpenLog || hit == kMuteNav || hit == kWatchNav ||
                       hit == kAddKeyword || hit == kWatchOnly || hit == kCountRefresh || hit == kListScroll ||
                       hit == kAvatarOpenDir || hit == kAvatarGrabAll || hit == kAvatarClear ||
@@ -4912,6 +4933,11 @@ void Panel::OnUp(int px, int py)
         }
         break;
     }
+    case kCardAvatarBtn:
+        st.cardAvatarBtn = !st.cardAvatarBtn;
+        Log(L"panel: 卡片里可获取头像 = %d", int(st.cardAvatarBtn));
+        if (changed) changed(st);
+        break;
     case kAutostart:
         st.autostart = !st.autostart;
         if (changed) changed(st);

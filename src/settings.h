@@ -88,6 +88,7 @@ struct AppSettings {
     bool pollEnabled = true;  // poll_enabled：关闭后不再定时读列表（只剩闪烁秒读这条即时通道）
     int pollSeconds = 2;      // poll_seconds：定时读取间隔（秒，1–60）
     bool flashGrab = false;    // flash_grab：任务栏图标闪烁时立刻抢读一轮
+    bool cardAvatarBtn = false; // card_avatar_btn：通知卡片上显示「获取头像」按钮（点一下自动抓取并绑定会话头像）
 
     // 勿扰模式：系统进入专注/勿扰、或前台有全屏应用时不弹卡片
     bool dndSystem = false;     // dnd_system

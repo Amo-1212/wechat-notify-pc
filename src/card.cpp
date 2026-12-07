@@ -676,7 +676,7 @@ struct ToastHost::Item {
     float x = 0, y = 0, yTarget = 0;
     float alpha = 0, alphaTarget = 1;
     int remainingMs = 6000;
-    bool hover = false, closeHover = false, muteHover = false, dying = false, placed = false, needPaint = true, iconTried = false;
+    bool hover = false, closeHover = false, muteHover = false, avatarHover = false, dying = false, placed = false, needPaint = true, iconTried = false;
     bool drag = false;        // 测试卡（效果测试）：开了「自定义位置」才能按住左键拖动
     bool dragging = false;    // 拖动进行中
     bool dragMoved = false;   // 这次按住已经真的移动过（超过阈值，松手算拖动不算点击）
@@ -762,6 +762,7 @@ void ToastHost::SetAvatars(std::vector<std::pair<std::wstring, std::wstring>> ta
     for (auto& item : items_) {
         item->icon = nullptr;
         item->iconTried = false;
+        item->avatarHover = false;
         item->needPaint = true;
     }
 }
@@ -772,6 +773,14 @@ std::wstring ToastHost::AvatarFor(const std::wstring& chat) const
         if (_wcsicmp(name.c_str(), chat.c_str()) == 0)
             return path;
     return {};
+}
+
+bool ToastHost::ShouldShowAvatarButton(const Item& item) const
+{
+    // 有来源图片或已绑定会话头像时卡片已经显示图片，不再给抓取按钮。
+    // 只看当前生效的 avatars_：notifyAvatar 关掉时表里为空，按钮仍可用。
+    return options_.avatarBtn && !item.n.chat.empty() && item.n.sourceImage.empty() &&
+           AvatarFor(item.n.chat).empty();
 }
 
 bool ToastHost::WorkArea(RECT& out) const
@@ -915,7 +924,7 @@ void ToastHost::DestroyItem(Item& item)
 }
 
 // 右上角两个按钮的命中矩形（像素，相对分层窗口左上角）。绘制和鼠标处理共用一套坐标。
-void ToastHost::HotZones(const Item& item, RECT& close, RECT& mute) const
+void ToastHost::HotZones(const Item& item, RECT& close, RECT& mute, RECT& avatar) const
 {
     const float s = item.s;
     // Mac 卡片投影边距是 kShadowMac(6)，普通卡片是 kShadow(16)；用错会把 ×/不再提醒 整体推偏。
@@ -932,9 +941,16 @@ void ToastHost::HotZones(const Item& item, RECT& close, RECT& mute) const
         close = RECT{LONG(std::lround(right - 24 * s)), LONG(std::lround(shadow + pad - 6 * s)), LONG(std::lround(right)),
                      LONG(std::lround(shadow + pad + 18 * s))};
     }
-    // “不再提醒”贴着关闭按钮左边，留 10px 缝
+    // “不再提醒”贴着关闭按钮左边，留 10px 缝；「获取头像」再贴着「不再提醒」左边。
+    // 已有头像（或来源图片）时 ShouldShowAvatarButton 为假，avatar 热区置空。
     const float gap = 10 * s, pill = 60 * s;
     mute = RECT{LONG(std::lround(close.left - gap - pill)), close.top, LONG(std::lround(close.left - gap)), close.bottom};
+    if (ShouldShowAvatarButton(item)) {
+        avatar = RECT{LONG(std::lround(mute.left - gap - pill)), mute.top,
+                      LONG(std::lround(mute.left - gap)), mute.bottom};
+    } else {
+        avatar = RECT{}; // 关掉开关 / 测试卡没会话名：热区置空，不会误命中 (0,0)
+    }
 }
 
 void ToastHost::MoveTestCardBy(int dx, int dy)
@@ -1204,8 +1220,8 @@ void ToastHost::Paint(Item& item)
     }
 
     // 右上角：默认显示时间，悬停时换成 [不再提醒] + 关闭按钮。
-    RECT rcClose{}, rcMute{};
-    HotZones(item, rcClose, rcMute);
+    RECT rcClose{}, rcMute{}, rcAvatar{};
+    HotZones(item, rcClose, rcMute, rcAvatar);
     const D2D1_RECT_F closeRect =
         D2D1::RectF(float(rcClose.left), float(rcClose.top), float(rcClose.right), float(rcClose.bottom));
     const D2D1_RECT_F muteRect = D2D1::RectF(float(rcMute.left), float(rcMute.top), float(rcMute.right), float(rcMute.bottom));
@@ -1215,6 +1231,25 @@ void ToastHost::Paint(Item& item)
             inkDark ? (item.muteHover ? D2D1::ColorF(0, 0, 0, 0.10f) : D2D1::ColorF(0, 0, 0, 0.05f))
                     : (item.muteHover ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(1, 1, 1, 0.10f));
         rt->CreateSolidColorBrush(pillBg, mb.GetAddressOf());
+        if (rcAvatar.right > rcAvatar.left) {
+            const D2D1_RECT_F avatarRect =
+                D2D1::RectF(float(rcAvatar.left), float(rcAvatar.top), float(rcAvatar.right), float(rcAvatar.bottom));
+            ComPtr<ID2D1SolidColorBrush> ab;
+            rt->CreateSolidColorBrush(inkDark ? D2D1::ColorF(0, 0, 0, 0.05f) : D2D1::ColorF(1, 1, 1, 0.10f),
+                                      ab.GetAddressOf());
+            if (ab) {
+                rt->FillRoundedRectangle(D2D1::RoundedRect(avatarRect, 4 * s, 4 * s), ab.Get());
+                ab->SetColor(inkDark ? D2D1::ColorF(0, 0, 0, item.avatarHover ? 0.72f : 0.52f)
+                                     : D2D1::ColorF(1, 1, 1, item.avatarHover ? 0.86f : 0.66f));
+                ComPtr<IDWriteTextLayout> al;
+                p.dwrite->CreateTextLayout(L"获取头像", 4, p.fSmall.Get(),
+                                           avatarRect.right - avatarRect.left, avatarRect.bottom - avatarRect.top,
+                                           al.GetAddressOf());
+                if (al)
+                    rt->DrawTextLayout(D2D1::Point2F(avatarRect.left, avatarRect.top), al.Get(), ab.Get(),
+                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
         if (mb && !item.n.chat.empty()) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(muteRect, 4 * s, 4 * s), mb.Get());
             mb->SetColor(inkDark ? D2D1::ColorF(0, 0, 0, 0.72f) : D2D1::ColorF(1, 1, 1, 0.86f));
@@ -1413,13 +1448,15 @@ void ToastHost::PaintMac(Item& item)
     const D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
     const float textLeft = iconRect.right + 14 * s;
     // 右上角要放时间 / 「不再提醒」，文字不许压到这一格下面。
-    RECT rcClose{}, rcMute{};
-    HotZones(item, rcClose, rcMute);
+    RECT rcClose{}, rcMute{}, rcAvatar{};
+    HotZones(item, rcClose, rcMute, rcAvatar);
     const D2D1_RECT_F closeRect =
         D2D1::RectF(float(rcClose.left), float(rcClose.top), float(rcClose.right), float(rcClose.bottom));
     const D2D1_RECT_F muteRect = D2D1::RectF(float(rcMute.left), float(rcMute.top), float(rcMute.right), float(rcMute.bottom));
     // 时间/「不再提醒」在中间一列，标题要让开；正文独占整行（见下方 bodyWidth）。
-    const float textRight = std::min(card.right - 16 * s, muteRect.left - 8 * s);
+    const float textRight =
+        std::min(card.right - 16 * s,
+                 (rcAvatar.right > rcAvatar.left ? rcAvatar.left : muteRect.left) - 8 * s);
     const float titleWidth = textRight - textLeft;
     // 右上角那一格（时间 / 不再提醒）统一画法：水平按这一格对齐，垂直与标题同一行。
     // DWrite 顶部有前导（metrics.top），要减掉才是光学居中。
@@ -1522,6 +1559,14 @@ void ToastHost::PaintMac(Item& item)
     const float cornerY = textTop + (th - tTop) / 2;
     item.cornerY = cornerY; // HotZones 据此把 × 热区垂直对齐到标题行
     if (item.hover) {
+        // 「获取头像」贴着「不再提醒」左边（规则页开关），同款文字按钮。
+        if (rcAvatar.right > rcAvatar.left) {
+            drawCorner(L"获取头像", 4, p.fSmall.Get(),
+                       inkDark ? D2D1::ColorF(0, 0, 0, item.avatarHover ? 0.88f : 0.52f)
+                               : D2D1::ColorF(1, 1, 1, item.avatarHover ? 0.95f : 0.66f),
+                       DWRITE_TEXT_ALIGNMENT_CENTER, cornerY, float(rcAvatar.left),
+                       float(rcAvatar.right - rcAvatar.left));
+        }
         // 「不再提醒」只留文字，不再铺灰色胶囊底；悬停这一块时字色加深做反馈。
         if (!item.n.chat.empty()) {
             const std::wstring label = L"\u4e0d\u518d\u63d0\u9192";
@@ -1618,11 +1663,13 @@ LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             // 卡片是 WS_EX_NOACTIVATE，鼠标点击不会自动给它键盘焦点；不抢焦点的话
             // 方向键仍发给设置面板，一旦面板失焦（点了别处）就移动不了。这里显式把焦点设到卡片。
             SetFocus(hwnd);
-            RECT close{}, mute{};
-            host.HotZones(*item, close, mute);
+            RECT close{}, mute{}, avatar{};
+            host.HotZones(*item, close, mute, avatar);
             const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
             const bool inBtn = (px >= close.left && px <= close.right && py >= close.top && py <= close.bottom) ||
-                               (px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom);
+                               (px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom) ||
+                               (avatar.right > avatar.left && px >= avatar.left && px <= avatar.right &&
+                                py >= avatar.top && py <= avatar.bottom);
             if (!inBtn) {
                 item->dragging = true;
                 item->dragMoved = false;
@@ -1679,14 +1726,17 @@ LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
-        RECT close{}, mute{};
-        host.HotZones(*item, close, mute);
+        RECT close{}, mute{}, avatar{};
+        host.HotZones(*item, close, mute, avatar);
         const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
         const bool inClose = px >= close.left && px <= close.right && py >= close.top && py <= close.bottom;
         const bool inMute = px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom;
-        if (inClose != item->closeHover || inMute != item->muteHover) {
+        const bool inAvatar = avatar.right > avatar.left && px >= avatar.left && px <= avatar.right &&
+                              py >= avatar.top && py <= avatar.bottom;
+        if (inClose != item->closeHover || inMute != item->muteHover || inAvatar != item->avatarHover) {
             item->closeHover = inClose;
             item->muteHover = inMute;
+            item->avatarHover = inAvatar;
             item->needPaint = true;
         }
         host.Tick();
@@ -1696,6 +1746,7 @@ LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         item->hover = false;
         item->closeHover = false;
         item->muteHover = false;
+        item->avatarHover = false;
         item->needPaint = true;
         host.Tick();
         return 0;
@@ -1722,13 +1773,20 @@ LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return 0;
             }
         }
-        RECT close{}, mute{};
-        host.HotZones(*item, close, mute);
+        RECT close{}, mute{}, avatar{};
+        host.HotZones(*item, close, mute, avatar);
         const float px = float(GET_X_LPARAM(lParam)), py = float(GET_Y_LPARAM(lParam));
         const bool inClose = px >= close.left && px <= close.right && py >= close.top && py <= close.bottom;
         const bool inMute = px >= mute.left && px <= mute.right && py >= mute.top && py <= mute.bottom;
-        Log(L"card: 点击 (%d,%d) 关闭=%d 不再提醒=%d", int(px), int(py), int(inClose), int(inMute));
-        if (inMute) {
+        const bool inAvatar = avatar.right > avatar.left && px >= avatar.left && px <= avatar.right &&
+                              py >= avatar.top && py <= avatar.bottom;
+        Log(L"card: 点击 (%d,%d) 关闭=%d 不再提醒=%d 获取头像=%d", int(px), int(py), int(inClose), int(inMute),
+            int(inAvatar));
+        if (inAvatar) {
+            // 抓头像不关卡片：抓完弹一张结果卡，原通知继续按超时消失。
+            if (host.avatarHandler_ && !item->n.chat.empty())
+                host.avatarHandler_(item->n.chat, item->n.pid);
+        } else if (inMute) {
             const std::wstring chat = item->n.chat;
             host.Dismiss(*item);
             if (host.muteHandler_ && !chat.empty())
@@ -1750,7 +1808,8 @@ LRESULT CALLBACK ToastHost::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
             return TRUE;
         }
-        SetCursor(LoadCursorW(nullptr, (item->closeHover || item->muteHover) ? IDC_HAND : IDC_ARROW));
+        SetCursor(LoadCursorW(nullptr,
+                              (item->closeHover || item->muteHover || item->avatarHover) ? IDC_HAND : IDC_ARROW));
         return TRUE;
     case WM_CAPTURECHANGED:
         // 拖动被系统打断（切换窗口等）：放弃这次拖动，位置等下次 Relayout 自然归位
