@@ -187,6 +187,16 @@ void RefreshSettingsChats(std::vector<std::wstring> names);
 // 外部（卡片上的“不再提醒”）改了屏蔽名单后，把面板里的副本同步过来。
 void RefreshSettingsMutes(const std::vector<std::wstring>& names);
 
+// 关于页「检查更新」回调：由主程序注册，点击后由主程序异步检查并提示。
+using UpdateCheck = std::function<void(HWND)>;
+void SetUpdateCheck(UpdateCheck fn);
+// 更新结果状态行：显示在关于页三个按钮下方（不是弹窗）。ok=true 用强调色，false 用警示色。
+void SetUpdateStatus(const std::wstring& text, bool ok);
+// 更新决策弹窗：面板内自绘确认框（关于页同款风格）。lines 支持多行；
+// cb 在用户点「是 / 否」后于 UI 线程回调，参数是是否确认。
+void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
+                       const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb);
+
 // 打开关于卡片。
 void OpenAbout(HWND owner);
 void OpenDonate(HWND owner);

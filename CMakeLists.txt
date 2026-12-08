@@ -19,6 +19,7 @@ add_executable(WeChatNotify WIN32
     src/toast.cpp
     src/traymenu.cpp
     src/a11y_panel.cpp
+    src/update.cpp
     res/app.rc
 )
 
@@ -33,7 +34,7 @@ target_compile_options(WeChatNotify PRIVATE /utf-8 /EHsc /W4)
 target_link_libraries(WeChatNotify PRIVATE
     d2d1 dwrite windowscodecs uiautomationcore ole32 oleaut32
     user32 gdi32 shell32 shlwapi dwmapi comctl32 advapi32 version comdlg32
-    windowsapp runtimeobject
+    windowsapp runtimeobject winhttp crypt32
 )
 
 # 独立小工具：只设置 SPI_SETSCREENREADER 标志，让微信 4.x 加载完整 UIA 树。

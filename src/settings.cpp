@@ -114,6 +114,7 @@ enum Hit {
     kAutostart,
     kOpenConfig,
     kOpenLog,
+    kCheckUpdate,
     kMore,
     kBack,
     kCardsField,
@@ -566,6 +567,11 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     static const HelpTip tipOpenLog{L"打开日志目录",
                                     L"里面是 log.txt。\n"
                                     L"出问题时点托盘菜单生成诊断报告更省事。"};
+    static const HelpTip tipCheckUpdate{L"检查更新",
+                                        L"从 GitHub 检查有没有新版本。\n"
+                                        L"有新版会提示是否下载，确认后自动\n"
+                                        L"替换并重启；旧版会留一份 .backup。\n"
+                                        L"需要能访问 github.com。"};
     static const HelpTip tipHeight{L"高度",
                                    L"通知卡片的高度（卡片 80–120、胶囊 44–120 px）。\n"
                                    L"调高能多显示几行消息，胶囊默认 68。\n"
@@ -685,6 +691,7 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     case kCardAvatarBtn: return &tipCardAvatarBtn;
     case kOpenConfig: return &tipOpenCfg;
     case kOpenLog: return &tipOpenLog;
+    case kCheckUpdate: return &tipCheckUpdate;
     case kMore: return &tipMore;
     case kMuteNav: return &tipMute;
     case kWatchNav: return &tipWatch;
@@ -878,7 +885,7 @@ struct Panel {
     D2D1_RECT_F rHelp{};     // 说明浮层的实际位置（点它只关浮层，不触发下面的控件）
 
     // 控件区域（DIP）
-    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenCfg{}, rOpenLog{};
+    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenCfg{}, rOpenLog{}, rCheckUpdate{};
     // 样式页第 1 张大卡：四组「标题行 + 按钮行」，标题各占一行
     D2D1_RECT_F rTitleMode{}, rTitleTheme{}, rTitlePos{}, rTitleName{}, rTitleOpen{};
     D2D1_RECT_F rTab[kTabCount]{}; // 左侧 Tab（样式 / 隐私 / 头像 / 名单 / 规则）
@@ -911,8 +918,14 @@ struct Panel {
     // 「会话头像」页：说明卡 + 会话列表（每行左边 22px 小头像）+ 底部三个按钮
     D2D1_RECT_F rAvatarNote{}, rAvatarOpen{}, rAvatarAll{}, rAvatarClear{};
     D2D1_RECT_F rConfirmCard{}, rConfirmYes{}, rConfirmNo{}; // 确认弹窗（面板内模态，关于页同款风格）
-    int confirmWhat_ = 0;      // 0=无 1=清空头像确认 2=一键抓取确认
+    int confirmWhat_ = 0;      // 0=无 1=清空头像确认 2=一键抓取确认 3=更新确认
     int confirmGrabCount_ = 0; // 抓取确认弹窗里显示的待抓会话数
+    std::wstring confirmTitle_, confirmBody_;  // 更新确认弹窗：标题 + 正文（\n 分行）
+    std::wstring confirmYes_ = L"确定", confirmNo_ = L"取消"; // 更新确认按钮文字
+    std::function<void(bool)> confirmCb_;      // 更新确认回调（yes/no）
+    std::wstring updateStatus_;                // 关于页按钮上方的两行状态文本（检查更新结果）
+    bool updateStatusOk_ = true;               // 状态行颜色：true 强调色 / false 警示红
+    int checkUpdatePhase_ = 0;                 // 0=空闲 1=检查中（按钮显示「检查中…」，防连点）
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> avatarBmps_; // 图片路径 → 缩略图（渲染目标重建时要清）
     std::set<std::wstring> avatarBad_;                       // 解码失败的路径，别每帧重试
     std::wstring pickDir_;                                   // 手动选图的起点（探测一次）
@@ -1075,6 +1088,7 @@ struct Panel {
 };
 
 std::unique_ptr<Panel> g_settings, g_about, g_procs, g_principle, g_donate;
+UpdateCheck g_updateCheck;
 
 // 每页的尺寸（DIP）
 void PanelSize(int m, int& w, int& h)
@@ -1107,7 +1121,7 @@ void PanelSize(int m, int& w, int& h)
     case kPrivacy: h = 580; break;   // 通知显示内容（3 个开关）
     case kSources: h = 580; break;   // 识别按钮 + 实例列表 + 标题/选图/删除
     case kDonate: h = 392; break;    // 说明页同款版式：卡片 + 文案 + 分隔线 + 二维码
-    default: h = 268; break;         // 关于
+    default: h = 288; break;         // 关于：删图标/标题后整体上移，三按钮同行 + 按钮上方两行状态
     }
 }
 
@@ -1257,6 +1271,13 @@ void Panel::Show()
 
 void Panel::Close()
 {
+    // 更新确认弹窗还开着就关面板：当作「取消」，把主程序的 job 还回去，别泄漏。
+    if (confirmWhat_ == 3 && confirmCb_) {
+        auto cb = std::move(confirmCb_);
+        confirmCb_ = nullptr;
+        confirmWhat_ = 0;
+        cb(false);
+    }
     if (hwnd)
         DestroyWindow(hwnd);
 }
@@ -1393,8 +1414,12 @@ void Panel::Layout()
         return;
 
     if (mode == kAbout) {
-        rOpenCfg = D2D1::RectF(cardX + 12, float(H - 60), cardX + 132, float(H - 24));
-        rOpenLog = D2D1::RectF(cardX + 144, float(H - 60), cardX + 264, float(H - 24));
+        // 三个按钮同一行，检查更新在最右；卡片内左右各留 12，按钮间距 10。
+        // 按钮贴底；上方 48px 留给两行更新状态（H=316），状态文字随按钮上移。
+        const float by = float(H - 62), bw = (cardW - 44) / 3;
+        rOpenCfg = D2D1::RectF(cardX + 12, by, cardX + 12 + bw, by + 36);
+        rOpenLog = D2D1::RectF(cardX + 22 + bw, by, cardX + 22 + 2 * bw, by + 36);
+        rCheckUpdate = D2D1::RectF(cardX + 32 + 2 * bw, by, cardX + 32 + 3 * bw, by + 36);
         return;
     }
 
@@ -2555,6 +2580,8 @@ int Panel::HitTest(float x, float y) const
             return kOpenConfig;
         if (InRect(rOpenLog, x, y))
             return kOpenLog;
+        if (InRect(rCheckUpdate, x, y))
+            return kCheckUpdate;
         return kNone;
     }
     if (mode == kDonate) // 打赏页没有控件，只有关闭按钮
@@ -2922,6 +2949,7 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
     case kCardAvatarBtn: return rCardAvatarBtn;
     case kOpenConfig: return rOpenCfg;
     case kOpenLog: return rOpenLog;
+    case kCheckUpdate: return rCheckUpdate;
     case kMore: return rMore;
     case kBack: return rBack;
     case kCardsField: return rCards;
@@ -3241,12 +3269,12 @@ void Panel::Paint()
     }
 
     if (mode == kAbout) {
-        DrawIcon(pad + 6, 86, 44, p);
-        Text(L"微信通知", pad + 62, 92, 240, 24, fTitle.Get(), text.Get());
-        Text(std::wstring(L"版本 v") + WCN_VERSION_WSTR, pad + 62, 114, 240, 18, fSmall.Get(), sub.Get());
-        Text(L"作者：阿阿阿默〃", pad + 62, 114, 240, 18, fSmall.Get(), sub.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
-        Text(L"把微信新消息显示为桌面通知。", pad + 12, 148, W - pad * 2 - 24, 20, fBody.Get(), text.Get());
-        Text(L"只读 UI Automation，不修改微信、不注入进程。", pad + 12, 170, W - pad * 2 - 24, 20, fBody.Get(), sub.Get());
+        // 说明文案在上、版本/作者在下：图标和「微信通知」标题已删。
+        Text(L"把微信新消息显示为桌面通知。", pad + 12, 92, W - pad * 2 - 24, 20, fBody.Get(), text.Get());
+        Text(L"只读 UI Automation，不修改微信、不注入进程。", pad + 12, 114, W - pad * 2 - 24, 20, fBody.Get(), sub.Get());
+        Text(std::wstring(L"版本 v") + WCN_VERSION_WSTR, pad + 12, 150, 240, 18, fSmall.Get(), text.Get());
+        Text(L"作者：阿阿阿默〃", pad + 12, 150, W - pad * 2 - 24, 18, fSmall.Get(), sub.Get(),
+             DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         auto btn = [&](const D2D1_RECT_F& r, const std::wstring& label, bool hot) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), hot ? ctrlBg.Get() : card.Get());
@@ -3256,6 +3284,26 @@ void Panel::Paint()
         };
         btn(rOpenCfg, L"打开配置目录", hover == kOpenConfig);
         btn(rOpenLog, L"打开日志目录", hover == kOpenLog);
+        btn(rCheckUpdate, checkUpdatePhase_ == 1 ? L"检查中…" : L"检查更新", hover == kCheckUpdate);
+        // 状态行：检查结果就地显示在按钮上方，两行自动折行，不再弹系统 MessageBox。
+        if (!updateStatus_.empty()) {
+            ComPtr<ID2D1SolidColorBrush> sb;
+            rt->CreateSolidColorBrush(updateStatusOk_ ? p.accent : D2D1::ColorF(0.85f, 0.32f, 0.30f), sb.GetAddressOf());
+            const float sx = ContentX() + 12, sy = rOpenCfg.top - 50, sw = ContentW() - 24;
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(dwrite->CreateTextLayout(updateStatus_.c_str(), UINT(updateStatus_.size()),
+                                                   fSmall.Get(), sw, 44, layout.GetAddressOf())) && layout) {
+                // fSmall 共用格式：作者行会设成 TRAILING，这里必须显式复位，否则状态两行靠右。
+                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                // fSmall 全局是 NO_WRAP，这里必须显式打开，否则长状态只显示一行省略号。
+                layout->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+                ComPtr<IDWriteInlineObject> sign;
+                dwrite->CreateEllipsisTrimmingSign(fSmall.Get(), sign.GetAddressOf());
+                DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                layout->SetTrimming(&trimming, sign.Get());
+                rt->DrawTextLayout(D2D1::Point2F(sx, sy), layout.Get(), sb.Get());
+            }
+        }
     } else if (mode == kDonate) {
         // 打赏页：版式照搬「实现原理」（宽 480 卡片 + 正文 + 分隔线），文案替换 + 二维码
         const float cardX = pad, cardW = float(W) - pad * 2;
@@ -4241,7 +4289,43 @@ void Panel::Paint()
 
     // 确认弹窗：半透明遮罩 + 居中卡片（关于页风格：card 底、8px 圆角、卡片色按钮）
     // 两种：清空头像 / 一键抓取；文案、高度、按钮字都按类型走，矩形在画的时候现算（HitTest 同步用）
-    if (confirmWhat_) {
+    if (confirmWhat_ == 3) {
+        // 通用更新确认：标题 + 正文（\n 分行）+ 左右两按钮，样式沿用面板内确认弹窗
+        std::vector<std::wstring> lines;
+        size_t from = 0;
+        while (true) {
+            const size_t at = confirmBody_.find(L'\n', from);
+            lines.push_back(confirmBody_.substr(from, at == std::wstring::npos ? std::wstring::npos : at - from));
+            if (at == std::wstring::npos)
+                break;
+            from = at + 1;
+        }
+        const float dlgW = W - 24, dlgH = 116.f + float(lines.size()) * 20.f;
+        const float dlgX = (W - dlgW) / 2, dlgY = (H - dlgH) / 2;
+        rConfirmCard = D2D1::RectF(dlgX, dlgY, dlgX + dlgW, dlgY + dlgH);
+        rConfirmNo = D2D1::RectF(dlgX + 16, dlgY + dlgH - 46, dlgX + dlgW / 2 - 5, dlgY + dlgH - 14);
+        rConfirmYes = D2D1::RectF(dlgX + dlgW / 2 + 5, dlgY + dlgH - 46, dlgX + dlgW - 16, dlgY + dlgH - 14);
+        const float txtW = dlgW - 40;
+        ComPtr<ID2D1SolidColorBrush> veil;
+        rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.45f), veil.GetAddressOf());
+        if (veil)
+            rt->FillRectangle(D2D1::RectF(0, 0, W, H), veil.Get());
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rConfirmCard, 8, 8), card.Get());
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rConfirmCard, 8, 8), border.Get(), 1.0f);
+        auto dlgBtn = [&](const D2D1_RECT_F& r, const std::wstring& label, bool hot, bool danger) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), hot ? ctrlBg.Get() : card.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 8, 8), border.Get(), 1.0f);
+            ComPtr<ID2D1SolidColorBrush> fg;
+            rt->CreateSolidColorBrush(danger ? p.accent : p.text, fg.GetAddressOf());
+            Text(label, r.left, r.top, r.right - r.left, r.bottom - r.top, fBody.Get(), fg.Get(),
+                 DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        Text(confirmTitle_, dlgX + 20, dlgY + 16, 260, 28, fTitle.Get(), text.Get());
+        for (size_t i = 0; i < lines.size(); ++i)
+            TextClipped(lines[i], dlgX + 20, dlgY + 52 + 20.f * i, txtW, 20, fBody.Get(), i == 0 ? text.Get() : sub.Get());
+        dlgBtn(rConfirmNo, confirmNo_, hover == kConfirmNo, false);
+        dlgBtn(rConfirmYes, confirmYes_, hover == kConfirmYes, true);
+    } else if (confirmWhat_) {
         const bool clearDlg = confirmWhat_ == 1;
         const float dlgW = W - 24, dlgH = clearDlg ? 148.f : 168.f;
         const float dlgX = (W - dlgW) / 2, dlgY = (H - dlgH) / 2;
@@ -4416,9 +4500,14 @@ void Panel::DrawHelp(const Palette& p)
     if (top + boxH > H - 12)
         top = anchor.top - 10 - boxH;
     top = std::clamp(top, 12.0f, std::max(12.0f, float(H) - 12 - boxH));
-    // 横向避让：气泡右缘不越过锚点（开关列）左界 -16，正对开关下方时不遮下一行的开关
+    // 横向避让：气泡右缘不越过锚点（开关列）左界 -16，正对开关下方时不遮下一行的开关。
+    // 关于页三个按钮在右下角，正文气泡较宽：沿按钮左缘靠右放，尖角才会落到按钮上（否则气泡贴最左，尖角被
+    // clamp 到气泡右端，离按钮很远——就是「检查更新」说明错位的原因）。
     float bx = ContentX();
-    if (bx + boxW > anchor.left - 16)
+    const bool aboutButton = helpHit == kOpenConfig || helpHit == kOpenLog || helpHit == kCheckUpdate;
+    if (aboutButton)
+        bx = std::clamp(anchor.left - 8, ContentX(), std::max(ContentX(), float(W) - 16 - boxW));
+    else if (bx + boxW > anchor.left - 16)
         bx = std::max(ContentX(), anchor.left - 16 - boxW);
     rHelp = D2D1::RectF(bx, top, bx + boxW, top + boxH);
 
@@ -4595,7 +4684,7 @@ void Panel::OnMouseMove(int px, int py)
     }
     const bool hand = hit == kClose || hit == kMore || hit == kBack || hit == kTest || hit == kCustomPos || hit == kAutostart ||
                       hit == kCardAvatarBtn ||
-                      hit == kOpenConfig || hit == kOpenLog || hit == kMuteNav || hit == kWatchNav ||
+                      hit == kOpenConfig || hit == kOpenLog || hit == kCheckUpdate || hit == kMuteNav || hit == kWatchNav ||
                       hit == kAddKeyword || hit == kWatchOnly || hit == kCountRefresh || hit == kListScroll ||
                       hit == kAvatarOpenDir || hit == kAvatarGrabAll || hit == kAvatarClear ||
                       hit == kOpenLocate || hit == kOpenIndep ||
@@ -5029,17 +5118,30 @@ void Panel::OnUp(int px, int py)
         const int what = confirmWhat_;
         confirmWhat_ = 0;
         hover = pressed = kNone;
-        if (what == 2)
+        if (what == 3) {
+            auto cb = std::move(confirmCb_);
+            confirmCb_ = nullptr;
+            if (cb)
+                cb(true);
+        } else if (what == 2)
             BatchGrabAll();
         else
             ClearAvatars();
         break;
     }
-    case kConfirmNo:
+    case kConfirmNo: {
+        const int what = confirmWhat_;
         confirmWhat_ = 0;
         hover = pressed = kNone;
+        if (what == 3) {
+            auto cb = std::move(confirmCb_);
+            confirmCb_ = nullptr;
+            if (cb)
+                cb(false);
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         break;
+    }
     case kAvatarOpenDir: {
         CreateDirectoryW(AvatarDir().c_str(), nullptr);
         std::wstring dir = AvatarDir();
@@ -5148,6 +5250,15 @@ void Panel::OnUp(int px, int py)
         break;
     case kOpenLog:
         ShellExecuteW(nullptr, L"open", AppDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case kCheckUpdate:
+        if (checkUpdatePhase_ == 1)
+            break; // 检查中防连点
+        checkUpdatePhase_ = 1;
+        updateStatus_.clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (g_updateCheck)
+            g_updateCheck(hwnd);
         break;
     default:
         // 「来源」页：点行首头像 = 给该来源选图片
@@ -6129,6 +6240,50 @@ void RefreshSettingsChats(std::vector<std::wstring> names)
         g_scanReady = true;
     }
     PostMessageW(p->hwnd, Panel::kScanDone, 0, 0);
+}
+
+void SetUpdateCheck(UpdateCheck fn)
+{
+    g_updateCheck = std::move(fn);
+}
+
+void SetUpdateStatus(const std::wstring& text, bool ok)
+{
+    if (!g_about || !g_about->hwnd)
+        return; // 关于页没开：状态行没人看，不强行弹面板
+    g_about->checkUpdatePhase_ = 0;
+    g_about->updateStatus_ = text;
+    g_about->updateStatusOk_ = ok;
+    InvalidateRect(g_about->hwnd, nullptr, FALSE);
+}
+
+void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
+                       const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb)
+{
+    // 下载完成时用户可能已经关掉关于页：决策弹窗必须可见，所以必要时重新打开。
+    if (!g_about || !g_about->hwnd)
+        OpenAbout(nullptr);
+    if (!g_about || !g_about->hwnd) {
+        if (cb)
+            cb(false); // 面板都开不出来就当取消，别把 job / 文件链路留在半路
+        return;
+    }
+    g_about->checkUpdatePhase_ = 0;
+    g_about->updateStatus_.clear();
+    g_about->confirmWhat_ = 3;
+    g_about->confirmTitle_ = title;
+    g_about->confirmBody_.clear();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i)
+            g_about->confirmBody_ += L'\n';
+        g_about->confirmBody_ += lines[i];
+    }
+    g_about->confirmYes_ = yesText;
+    g_about->confirmNo_ = noText;
+    g_about->confirmCb_ = std::move(cb);
+    g_about->hover = g_about->pressed = kNone;
+    SetForegroundWindow(g_about->hwnd);
+    InvalidateRect(g_about->hwnd, nullptr, FALSE);
 }
 
 void OpenAbout(HWND owner)

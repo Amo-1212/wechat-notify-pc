@@ -1,0 +1,32 @@
+// GitHub Releases 检查更新：WinHTTP 拉取 latest，下载 asset 并校验 SHA256。
+#pragma once
+
+#include <string>
+
+namespace wcn {
+
+struct ReleaseInfo {
+    bool ok = false;
+    std::wstring version; // tag_name，例如 L"v2.4.2"
+    std::wstring url;     // WeChatNotify.exe（兼容旧 WeChatNotify-*.exe）的 browser_download_url
+    std::wstring digest;  // API 返回的 sha256:xxxx（纯 hex）
+    std::wstring error;
+};
+
+// 后台线程调用：查 latest release，优先找 WeChatNotify.exe，兼容旧 WeChatNotify-*.exe。
+ReleaseInfo FetchLatestRelease();
+
+// 后台线程调用：下载 asset 到 dest，按 digest 校验 SHA256（digest 为空则跳过校验）。
+bool DownloadAsset(const std::wstring& url, const std::wstring& dest, const std::wstring& digest,
+                   std::wstring& error);
+
+// 版本比较：a > b 返回正数，相等返回 0。"v2.4" 与 "2.4.1" 都能解析。
+int CompareVersion(const std::wstring& a, const std::wstring& b);
+
+// %LOCALAPPDATA%\WeChatNotify\update
+std::wstring UpdateDir();
+
+// 当前进程 exe 的完整路径
+std::wstring CurrentExePath();
+
+} // namespace wcn

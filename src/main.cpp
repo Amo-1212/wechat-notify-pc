@@ -8,6 +8,7 @@
 #include "traymenu.h"
 #include "uia_reader.h"
 #include "a11y_panel.h"
+#include "update.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -40,6 +41,18 @@ constexpr wchar_t kRunValue[] = L"WeChatNotify";
 // Flash 兜底：微信主窗口在任务栏闪烁 = 有新消息。仅当 UIA 会话列表从未读到时启用；
 // 一旦列表可读，就完全交给原来的读取线程，避免重复弹卡。
 constexpr DWORD kFlashCardGapMs = 5000; // 闪烁连续发，5 秒内只出一张卡
+
+// 关于页「检查更新」：后台线程把结果 PostMessage 回 UI 线程（WM_APP+4 检查 / +5 下载），
+// 堆对象由 UI 分支 unique_ptr 接管；检查/下载都不阻塞面板。
+constexpr UINT kUpdateCheckedMsg = WM_APP + 4;
+constexpr UINT kUpdateDownloadedMsg = WM_APP + 5;
+struct UpdateResult {
+    wcn::ReleaseInfo info;  // 检查阶段用
+    std::wstring path;      // 下载阶段用
+    std::wstring error;
+    bool ok = false;
+    bool newer = false;
+};
 
 // HSHELL_FLASH / HSHELL_REDRAW 的 lParam 是窗口句柄（RegisterShellHookWindow 投递到窗口过程）。
 bool IsWeChatFlashWindow(HWND h, const std::vector<std::wstring>& extraProcs)
@@ -1306,6 +1319,57 @@ static bool RelaunchAsUser()
     return ok;
 }
 
+// 自动更新：新 exe 以 --apply-update=<旧进程 pid> --apply-target=<目标 exe 路径> 启动，
+// 等旧进程退出 → 备份旧 exe → 覆盖目标 → 重启。整个流程在单实例检测之前跑。
+int RunApplyUpdate(const std::vector<std::wstring>& args)
+{
+    DWORD oldPid = 0;
+    std::wstring target;
+    for (const auto& a : args) {
+        if (a.rfind(L"--apply-update=", 0) == 0)
+            oldPid = wcstoul(a.c_str() + 15, nullptr, 10);
+        else if (a.rfind(L"--apply-target=", 0) == 0) {
+            target = a.substr(15);
+            if (target.size() >= 2 && target.front() == L'"' && target.back() == L'"')
+                target = target.substr(1, target.size() - 2);
+        }
+    }
+    const std::wstring self = wcn::CurrentExePath();
+    wcn::Log(L"update: apply pid=%lu target=%s self=%s", oldPid, target.c_str(), self.c_str());
+    if (!oldPid || target.empty() || self.empty())
+        return 1;
+
+    // 等旧进程退出（最多 15 秒），否则目标 exe 被占用无法覆盖。
+    if (HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, oldPid)) {
+        WaitForSingleObject(proc, 15000);
+        CloseHandle(proc);
+    }
+    Sleep(500);
+
+    // 新 exe 在 update 目录里，先把它复制到目标同目录的 .new 临时文件，
+    // 再备份旧 exe、覆盖。失败时把备份拷回去。
+    const std::wstring dir = target.substr(0, target.rfind(L'\\'));
+    const std::wstring staging = dir + L"\\WeChatNotify.staging.exe";
+    const std::wstring backup = dir + L"\\WeChatNotify.backup.exe";
+    CopyFileW(self.c_str(), staging.c_str(), FALSE);
+    if (GetFileAttributesW(staging.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        wcn::Log(L"update: 暂存失败");
+        return 1;
+    }
+    DeleteFileW(backup.c_str());
+    CopyFileW(target.c_str(), backup.c_str(), FALSE); // 备份失败也继续：旧 exe 可能已不在
+    if (!CopyFileW(staging.c_str(), target.c_str(), FALSE)) {
+        wcn::Log(L"update: 覆盖失败 %lu，尝试回滚", GetLastError());
+        if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES)
+            CopyFileW(backup.c_str(), target.c_str(), FALSE);
+        return 1;
+    }
+    wcn::Log(L"update: 覆盖成功，重启 %s", target.c_str());
+    DeleteFileW(staging.c_str());
+    ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1319,6 +1383,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     const bool demo = std::ranges::find(args, L"--demo") != args.end();
     const bool dump = std::ranges::find(args, L"--dump") != args.end();
     const bool debug = std::ranges::find(args, L"--debug") != args.end();
+
+    if (std::ranges::find(args, L"--apply-update") != args.end())
+        return RunApplyUpdate(args);
 
     if (std::ranges::find(args, L"--selftest") != args.end())
         return RunSelfTest();
@@ -1793,6 +1860,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         wcn::Log(L"avatar: 卡片获取头像 %s → %d（%s）", chat.c_str(), int(ok), n.summary.c_str());
     });
 
+    // 关于页「检查更新」：后台查 release → 回 UI 弹确认 → 后台下载 → 回 UI 启动 updater。
+    wcn::SetUpdateCheck([engine = host.Engine()](HWND) {
+        std::thread([engine] {
+            auto* r = new UpdateResult();
+            r->info = wcn::FetchLatestRelease();
+            r->ok = r->info.ok;
+            r->newer = r->ok && wcn::CompareVersion(r->info.version, WCN_VERSION_WSTR) > 0;
+            if (!r->info.ok)
+                r->error = r->info.error;
+            if (!PostMessageW(engine, kUpdateCheckedMsg, 0, reinterpret_cast<LPARAM>(r)))
+                delete r;
+        }).detach();
+    });
+
     auto openSettings = [&] {
         wcn::AppSettings current;
         current.render = cfg.render;
@@ -2099,12 +2180,79 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 ULONGLONG& lastCard = lastFlashCardByPid[flashedPid];
                 if (reader->PidRecentlyRead(flashedPid) || now - lastCard < kFlashCardGapMs) {
                     // 该 pid 最近读得到会话（正常卡片通道在工作）/ 限流窗口内：不出兜底卡
-                } else {
+                } else if (!pendingFlashCheck.count(flashedPid)) {
                     // 先别急着弹：闪烁已触发秒读，延迟 1.5 秒复查——真读不到会话才兜底，
                     // 避免正常卡片和闪烁卡双弹（用户 2026-12-05 反馈）。
-                    lastCard = now;
+                    // 注意：lastCard 只能在真正发卡时更新（见上方复查分支）。这里提前写会让
+                    // 复查时 nowT-lastCard < kFlashCardGapMs 被限流跳过，兜底卡永远发不出来。
+                    // 已在复查队列中的 pid 不重复排队，避免连续闪烁把复查时间无限后延。
                     pendingFlashCheck[flashedPid] = now + kFlashCheckDelayMs;
                     SetTimer(host.Engine(), kFlashCheckTimer, 300, nullptr);
+                }
+            }
+            continue;
+        }
+        // 检查更新完成：弹确认，用户同意就后台下载。
+        if (msg.hwnd == host.Engine() && msg.message == kUpdateCheckedMsg) {
+            std::unique_ptr<UpdateResult> r(reinterpret_cast<UpdateResult*>(msg.lParam));
+            if (r) {
+                if (!r->ok) {
+                    wcn::Log(L"update: 检查失败 %s", r->error.c_str());
+                    wcn::SetUpdateStatus(L"检查失败：" + r->error + L"（需能访问 github.com）", false);
+                } else if (!r->newer) {
+                    wcn::SetUpdateStatus(L"已是最新版本 v" + std::wstring(WCN_VERSION_WSTR) + L"，发现 " +
+                                             r->info.version, true);
+                } else {
+                    auto* job = new UpdateResult();
+                    job->info = r->info;
+                    wcn::ShowUpdateConfirm(L"发现新版本",
+                        {L"新版本 " + r->info.version + L"，当前 v" + std::wstring(WCN_VERSION_WSTR),
+                         L"下载后自动替换并重启，旧版留一份 .backup。", L"是否现在更新？"},
+                        L"立即更新", L"取消",
+                        [engine = host.Engine(), job](bool yes) {
+                            if (!yes) {
+                                delete job;
+                                return;
+                            }
+                            std::thread([engine, job] {
+                                const std::wstring dir = wcn::UpdateDir();
+                                // 下载到更新目录用固定名，避免版本升级后残留多个 exe；目标文件名始终不变。
+                                const std::wstring dest = dir + L"\\WeChatNotify.exe";
+                                job->ok = wcn::DownloadAsset(job->info.url, dest, job->info.digest, job->error);
+                                job->path = job->ok ? dest : std::wstring();
+                                if (!PostMessageW(engine, kUpdateDownloadedMsg, 0, reinterpret_cast<LPARAM>(job)))
+                                    delete job;
+                            }).detach();
+                        });
+                }
+            }
+            continue;
+        }
+        // 下载完成：提示后拉起新 exe 的 --apply-update，自己退出。
+        if (msg.hwnd == host.Engine() && msg.message == kUpdateDownloadedMsg) {
+            std::unique_ptr<UpdateResult> r(reinterpret_cast<UpdateResult*>(msg.lParam));
+            if (r) {
+                if (!r->ok) {
+                    wcn::Log(L"update: 下载失败 %s", r->error.c_str());
+                    wcn::SetUpdateStatus(L"下载失败：" + r->error, false);
+                } else {
+                    // r 的生命周期交给 UI 回调（确认 / 取消都在这里释放），避免弹窗期间被回收。
+                    UpdateResult* job = r.release();
+                    wcn::ShowUpdateConfirm(L"新版本已下载",
+                        {L"点确定后将自动替换并重启程序。"}, L"确定替换", L"稍后",
+                        [job](bool yes) {
+                            if (!yes) {
+                                delete job;
+                                return;
+                            }
+                            std::wstring updaterArgs = L"--apply-update=" + std::to_wstring(GetCurrentProcessId()) +
+                                                       L" --apply-target=\"" + wcn::CurrentExePath() + L"\"";
+                            ShellExecuteW(nullptr, L"open", job->path.c_str(), updaterArgs.c_str(), nullptr,
+                                          SW_SHOWNORMAL);
+                            wcn::Log(L"update: 已启动 updater，准备退出");
+                            delete job;
+                            PostQuitMessage(0);
+                        });
                 }
             }
             continue;
