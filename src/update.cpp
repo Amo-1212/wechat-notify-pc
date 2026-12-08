@@ -57,21 +57,37 @@ std::wstring JsonString(const std::wstring& json, const std::wstring& key)
     return json.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// 找下一个 "name" 字段的值。GitHub 按 Accept / 网络条件可能返回紧凑 JSON（无空格）
+// 或缩进 JSON（有空格），不能硬编码 "\": \""，只认结构：引号名 → 冒号 → 引号值。
+bool NextNameField(const std::wstring& json, size_t from, size_t& fieldAt, size_t& valueStart, size_t& valueEnd)
+{
+    const std::wstring field = L"\"name\"";
+    const size_t at = json.find(field, from);
+    if (at == std::wstring::npos)
+        return false;
+    const size_t colon = json.find(L':', at + field.size());
+    if (colon == std::wstring::npos)
+        return false;
+    const size_t q1 = json.find(L'"', colon + 1);
+    if (q1 == std::wstring::npos)
+        return false;
+    const size_t q2 = json.find(L'"', q1 + 1);
+    if (q2 == std::wstring::npos)
+        return false;
+    fieldAt = at;
+    valueStart = q1 + 1;
+    valueEnd = q2;
+    return true;
+}
+
 // 在 assets 数组里找更新包：优先固定名 WeChatNotify.exe，找不到再兼容旧版 WeChatNotify-*.exe。
 void FindExeAsset(const std::wstring& json, std::wstring& url, std::wstring& digest)
 {
-    const std::wstring key = L"\"name\": \"";
-    size_t from = 0;
+    size_t from = 0, at = 0, vs = 0, ve = 0;
     std::wstring fallbackUrl, fallbackDigest;
-    while (true) {
-        const size_t at = json.find(key, from);
-        if (at == std::wstring::npos)
-            break;
-        const size_t nameEnd = json.find(L'"', at + key.size());
-        if (nameEnd == std::wstring::npos)
-            break;
-        const std::wstring name = json.substr(at + key.size(), nameEnd - at - key.size());
-        from = nameEnd + 1;
+    while (NextNameField(json, from, at, vs, ve)) {
+        const std::wstring name = json.substr(vs, ve - vs);
+        from = ve + 1;
         if (name.size() < 4 || name.compare(name.size() - 4, 4, L".exe") != 0)
             continue;
         const bool fixed = name == L"WeChatNotify.exe";
@@ -79,7 +95,8 @@ void FindExeAsset(const std::wstring& json, std::wstring& url, std::wstring& dig
         if (!fixed && !legacy)
             continue;
         // 从这个 asset 的 name 往后截取一段，取同段里的 url / digest（避免撞到别的 asset）
-        const size_t segEnd = json.find(L"\"name\": \"", from);
+        size_t nextAt = 0, dummy1 = 0, dummy2 = 0;
+        const size_t segEnd = NextNameField(json, from, nextAt, dummy1, dummy2) ? nextAt : std::wstring::npos;
         const std::wstring seg = json.substr(at, segEnd == std::wstring::npos ? std::wstring::npos : segEnd - at);
         const std::wstring u = JsonString(seg, L"browser_download_url");
         if (u.empty())
