@@ -52,6 +52,7 @@ struct AppSettings {
 
     // ↓ 「更多设置选项」页：对应 config.ini 里其余可调项
     int maxCards = 4;   // max_cards：同屏最多几张
+    bool stackPaging = false; // stack_paging：弹出样式 0 平铺展开 1 堆叠翻页（滚轮翻牌）
     int corner = 1;     // corner：0 左上 1 右下 2 右上 3 左下 4 中上 5 中下
     bool customPos = false; // custom_pos：自定义位置（拖「效果测试」卡片设定，锚点存 custom_x/custom_y）
     // 卡片外观微调：圆角 0–60 px（60 = 全角 / 半圆），背景不透明度 0–100%
@@ -66,9 +67,9 @@ struct AppSettings {
     int macShadow = 30;   // mac_shadow：胶囊卡投影 %（0–100，30 = 默认）
     // 卡片宽高：样式页「卡片外观」卡里的宽度 / 高度滑块（跟圆角一样按外观分套）
     int cardWidth = kCardDefWidth;   // card_width：Win11 卡片宽度 px（200–500）
-    int cardHeight = kCardDefHeight; // card_height：Win11 卡片高度 px（40–120）
+    int cardHeight = kCardDefHeight; // card_height：Win11 卡片高度 px（95–130）
     int macWidth = kMacDefWidth;     // mac_width：胶囊卡宽度 px（200–500）
-    int macHeight = kMacDefHeight;   // mac_height：胶囊卡高度 px（40–120）
+    int macHeight = kMacDefHeight;   // mac_height：胶囊卡高度 px（44–120）
     // 「自定义」那套外观值：跟卡片/胶囊各存一套，调样式滑块时自动切到这个模式
     int customStyle = 0;  // custom_style：自定义用哪种形态 0 = Win11 卡片 1 = 胶囊
     int customRadius = 8;    // custom_radius：圆角 px（0–60）
@@ -76,7 +77,7 @@ struct AppSettings {
     int customBlur = 0;      // custom_blur：背景模糊（0–50）
     int customShadow = 30;   // custom_shadow：投影浓淡 %（0–100）
     int customWidth = kCustomDefWidth;   // custom_width：宽度 px（200–500）
-    int customHeight = kCustomDefHeight; // custom_height：高度 px（40–120）
+    int customHeight = kCustomDefHeight; // custom_height：高度 px（卡片 95–130 / 胶囊 44–120）
     bool pauseOnHover = true;   // pause_on_hover：鼠标停在卡片上时不消失
     bool blockOfficial = false; // block_official：不显示公众号/订阅号消息
     bool readyCard = true;      // ready_card：启动后弹一张“已开始监听”
