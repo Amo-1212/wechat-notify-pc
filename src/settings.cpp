@@ -6337,6 +6337,14 @@ void RefreshSettingsMutes(const std::vector<std::wstring>& names)
     InvalidateRect(g_settings->hwnd, nullptr, FALSE);
 }
 
+void RefreshSettingsAvatars(const std::vector<std::pair<std::wstring, std::wstring>>& avatars)
+{
+    if (!g_settings || !g_settings->hwnd)
+        return;
+    g_settings->st.avatars = avatars;
+    InvalidateRect(g_settings->hwnd, nullptr, FALSE);
+}
+
 void RefreshSettingsChats(std::vector<std::wstring> names)
 {
     Panel* p = g_settings.get();

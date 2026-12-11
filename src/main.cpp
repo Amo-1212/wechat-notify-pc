@@ -1881,6 +1881,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 cfg.avatars.emplace_back(chat, path);
             SaveAvatars(cfg);
             host.SetAvatars(cfg.notifyAvatar ? cfg.avatars : std::vector<std::pair<std::wstring, std::wstring>>());
+            // 面板可能正开着：同步头像表，避免切页/切换弹出样式时旧副本回写冲掉这条新绑定。
+            wcn::RefreshSettingsAvatars(cfg.avatars);
             n.summary = redDot
                             ? L"已获取「" + chat + L"」的头像，但角上还带红点，建议清掉未读后重抓。"
                             : L"已获取「" + chat + L"」的头像，这张卡片以后就用它。";

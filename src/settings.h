@@ -188,6 +188,10 @@ void RefreshSettingsChats(std::vector<std::wstring> names);
 // 外部（卡片上的“不再提醒”）改了屏蔽名单后，把面板里的副本同步过来。
 void RefreshSettingsMutes(const std::vector<std::wstring>& names);
 
+// 外部（卡片上的“获取头像”）抓到新头像后，把面板里的头像表同步过来，
+// 避免面板里过期的副本在下次 changed 回写时把新绑定冲掉。
+void RefreshSettingsAvatars(const std::vector<std::pair<std::wstring, std::wstring>>& avatars);
+
 // 关于页「检查更新」回调：由主程序注册，点击后由主程序异步检查并提示。
 using UpdateCheck = std::function<void(HWND)>;
 void SetUpdateCheck(UpdateCheck fn);
