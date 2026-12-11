@@ -34,7 +34,7 @@ namespace {
 constexpr UINT kTrayMessage = wcn::kTrayCallback;
 constexpr UINT kMenuPause = 1, kMenuSettings = 2, kMenuExit = 4, kMenuTest = 5, kMenuAbout = 6,
                kMenuConfig = 7, kMenuDiag = 8, kMenuProcs = 9, kMenuA11yPatch = 10, kMenuPrinciple = 11,
-               kMenuDonate = 12;
+               kMenuDonate = 12, kMenuStackPaging = 13, kMenuStackDemo = 14;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"WeChatNotify";
 
@@ -114,9 +114,9 @@ struct Config {
     int macShadow = 30;   // mac_shadow：胶囊卡投影 %（0–100）
     // 卡片宽高：样式页「卡片外观」卡里的宽度 / 高度滑块（跟圆角一样按外观分套）
     int cardWidth = 364;  // card_width：Win11 卡片宽度 px（200–500）
-    int cardHeight = 120; // card_height：Win11 卡片高度 px（40–120）
+    int cardHeight = 120; // card_height：Win11 卡片高度 px（95–130）
     int macWidth = 360;   // mac_width：胶囊卡宽度 px（200–500）
-    int macHeight = 68;   // mac_height：胶囊卡高度 px（40–120）
+    int macHeight = 68;   // mac_height：胶囊卡高度 px（44–120）
     // 「自定义」那套外观值：跟卡片、胶囊各存一份，调样式滑块时自动切到这一档
     int customStyle = 0;    // custom_style：自定义用哪种形态 0 = Win11 卡片 1 = 胶囊
     int customRadius = 8;   // custom_radius：自定义圆角 px（0–60）
@@ -124,7 +124,7 @@ struct Config {
     int customBlur = 0;     // custom_blur：自定义模糊（0–50）
     int customShadow = 30;  // custom_shadow：自定义投影 %（0–100，30 = 默认）
     int customWidth = 364;  // custom_width：自定义宽度 px（200–500）
-    int customHeight = 120; // custom_height：自定义高度 px（40–120）
+    int customHeight = 120; // custom_height：自定义高度 px（卡片 95–130 / 胶囊 44–120）
     int theme = 0;   // 0 跟随系统 1 浅色 2 深色 3 随背景（按通知实际背景定文字黑白）
     int render = 0;  // 0 默认通知（自绘卡片） 1 Windows 通知 2 胶囊 3 自定义
     bool blockOfficial = false;
@@ -150,6 +150,7 @@ struct Config {
                                 // 开启后名单里的会话若消息内容命中 watch_keywords 仍弹卡
     bool flashGrab = false;     // 1 = 收到任务栏闪烁立即抢读（聊天窗开着时抢在微信清零未读之前），默认关
     bool cardAvatarBtn = false; // card_avatar_btn：通知卡片悬停时显示「获取头像」按钮（在「不再提醒」左边）
+    bool stackPaging = false;   // stack_paging：堆叠翻页（试验）；关 = 普通逐张排列
     bool pollEnabled = true;    // poll_enabled：1 = 定时读微信会话列表；0 = 只留闪烁秒读
     int pollSeconds = 2;        // poll_seconds：定时读取间隔（秒，1–60）
     std::vector<std::wstring> muteChats;  // 指定不显示通知的会话（按会话名匹配）
@@ -228,6 +229,8 @@ Config LoadConfig()
             L"timeout=3\r\n"
             L"# rows: 消息获取对话数（只处理会话列表的前 N 行）\r\n"
             L"rows=20\r\n"
+            L"# stack_paging: 1 = 堆叠翻页（滚轮翻牌，试验功能）\r\n"
+            L"stack_paging=0\r\n"
             L"# max_cards: 同屏最多几张\r\n"
             L"max_cards=4\r\n"
             L"# corner: bottom-right / top-right / bottom-left / top-left / center-top / center-bottom\r\n"
@@ -340,6 +343,7 @@ Config LoadConfig()
     cfg.muteKwNotify = ReadInt(text, L"mute_kw_notify", 0) != 0;
     cfg.flashGrab = ReadInt(text, L"flash_grab", 0) != 0;
     cfg.cardAvatarBtn = ReadInt(text, L"card_avatar_btn", 0) != 0;
+    cfg.stackPaging = ReadInt(text, L"stack_paging", 0) != 0;
     cfg.pollEnabled = ReadInt(text, L"poll_enabled", 1) != 0;
     cfg.pollSeconds = std::clamp(ReadInt(text, L"poll_seconds", cfg.pollSeconds), 1, 60);
     cfg.myNames = wcn::SplitChatNames(ReadStr(text, L"my_names"));
@@ -373,11 +377,11 @@ Config LoadConfig()
     cfg.cardHeight = std::clamp(ReadInt(text, L"card_height", cfg.cardHeight), wcn::kMinCardHeightCard,
                                 wcn::kMaxCardHeight);
     cfg.macWidth = std::clamp(ReadInt(text, L"mac_width", cfg.macWidth), wcn::kMinCardWidth, wcn::kMaxCardWidth);
-    cfg.macHeight = std::clamp(ReadInt(text, L"mac_height", cfg.macHeight), wcn::kMinCardHeightMac, wcn::kMaxCardHeight);
+    cfg.macHeight = std::clamp(ReadInt(text, L"mac_height", cfg.macHeight), wcn::kMinCardHeightMac, wcn::kMaxCardHeightMac);
     cfg.customWidth = std::clamp(ReadInt(text, L"custom_width", cfg.customWidth), wcn::kMinCardWidth, wcn::kMaxCardWidth);
     cfg.customHeight = std::clamp(ReadInt(text, L"custom_height", cfg.customHeight),
                                   cfg.customStyle == 1 ? wcn::kMinCardHeightMac : wcn::kMinCardHeightCard,
-                                  wcn::kMaxCardHeight);
+                                  cfg.customStyle == 1 ? wcn::kMaxCardHeightMac : wcn::kMaxCardHeight);
     const std::wstring theme = ReadStr(text, L"theme");
     if (theme == L"light")
         cfg.theme = 1;
@@ -688,6 +692,7 @@ void SaveConfig(const Config& cfg)
     text = Upsert(text, L"mute_kw_notify", cfg.muteKwNotify ? L"1" : L"0");
     text = Upsert(text, L"flash_grab", cfg.flashGrab ? L"1" : L"0");
     text = Upsert(text, L"card_avatar_btn", cfg.cardAvatarBtn ? L"1" : L"0");
+    text = Upsert(text, L"stack_paging", cfg.stackPaging ? L"1" : L"0");
     text = Upsert(text, L"poll_enabled", cfg.pollEnabled ? L"1" : L"0");
     text = Upsert(text, L"poll_seconds", std::to_wstring(cfg.pollSeconds));
     text = Upsert(text, L"my_names", wcn::JoinChatNames(cfg.myNames));
@@ -1381,6 +1386,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     for (int i = 1; i < __argc; ++i)
         args.emplace_back(__wargv[i]);
     const bool demo = std::ranges::find(args, L"--demo") != args.end();
+    const bool demoStack = std::ranges::find(args, L"--stack-demo") != args.end();
     const bool dump = std::ranges::find(args, L"--dump") != args.end();
     const bool debug = std::ranges::find(args, L"--debug") != args.end();
 
@@ -1490,25 +1496,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         o.style = mac ? 1 : 0;
         // 高度有下限：Win11 卡片要放得下「顶栏 + 标题 + 一行正文」，胶囊只要一行
         const int minH = mac ? wcn::kMinCardHeightMac : wcn::kMinCardHeightCard;
+        const int maxH = mac ? wcn::kMaxCardHeightMac : wcn::kMaxCardHeight;
         if (custom) {
             o.radius = cfg.customRadius;
             o.opacity = cfg.customOpacity;
             o.blur = cfg.customBlur;
             o.shadow = cfg.customShadow;
             o.width = std::clamp(cfg.customWidth, wcn::kMinCardWidth, wcn::kMaxCardWidth);
-            o.height = std::clamp(cfg.customHeight, minH, wcn::kMaxCardHeight);
+            o.height = std::clamp(cfg.customHeight, minH, maxH);
         } else {
             o.radius = mac ? cfg.macRadius : cfg.cardRadius;
             o.opacity = mac ? cfg.macOpacity : cfg.cardOpacity;
             o.blur = mac ? cfg.macBlur : cfg.cardBlur;
             o.shadow = mac ? cfg.macShadow : cfg.cardShadow;
             o.width = std::clamp(mac ? cfg.macWidth : cfg.cardWidth, wcn::kMinCardWidth, wcn::kMaxCardWidth);
-            o.height = std::clamp(mac ? cfg.macHeight : cfg.cardHeight, minH, wcn::kMaxCardHeight);
+            o.height = std::clamp(mac ? cfg.macHeight : cfg.cardHeight, minH, maxH);
         }
         o.titlePos = cfg.sourceTitlePos;
         o.titleSep = cfg.sourceSep;
         o.clickOpen = cfg.clickOpen;
         o.avatarBtn = cfg.cardAvatarBtn;
+        o.stackPaging = cfg.stackPaging;
         o.customPos = cfg.customPos;
         o.customX = cfg.customX;
         o.customY = cfg.customY;
@@ -1708,6 +1716,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         Deliver(n, true); // 测试效果不受勿扰模式影响
     };
 
+    // 托盘「预览堆叠翻页」：临时开堆叠、弹 5 张演示卡（不写配置，关掉程序就恢复）。
+    auto previewStack = [&] {
+        wcn::CardOptions o = host.Options();
+        o.stackPaging = true;
+        o.maxCards = 5; // 演示要 5 张都留在屏上（配置不改）
+        host.SetOptions(o);
+        const int savedMax = cfg.maxCards; // 演示临时放宽，不写配置
+        cfg.maxCards = 5;
+        static const wchar_t* chats[] = {L"产品设计组", L"妈妈", L"文件传输助手", L"项目群", L"张三"};
+        static const wchar_t* texts[] = {
+            L"张工：新版任务栏的圆角和间距我调好了，你看下截图里的第三版。",
+            L"今晚回家吃饭吗？我炖了排骨。",
+            L"[图片]",
+            L"李工：需求文档我已经更新到共享盘了，麻烦有空看一下。",
+            L"在吗？有个事情想跟你确认一下。",
+        };
+        for (int i = 0; i < 5; ++i) {
+            wcn::Notice n;
+            n.chat = chats[i];
+            n.summary = texts[i];
+            n.exe = wcn::FindWeChatExe();
+            n.demoHold = true;
+            Deliver(n, true); // 演示不受勿扰/全屏拦截
+        }
+        cfg.maxCards = savedMax;
+    };
+
     // 「来源」页「测试识别」：用选中来源的身份发一条假消息，走完整投递链（标题前缀 + 头像都会生效）。
     wcn::SetTestSource([&](const wcn::SourceEntry& s) {
         wcn::Notice n;
@@ -1729,7 +1764,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         for (const auto& a : args)
             if (a.rfind(L"--chat=", 0) == 0)
                 demoChat = a.substr(7);
-        if (!demoChat.empty()) {
+        if (demoStack) {
+            previewStack();
+        } else if (!demoChat.empty()) {
             wcn::Notice n;
             n.chat = demoChat;
             n.summary = L"这是一条定位会话测试消息，点卡片试试。";
@@ -1882,6 +1919,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         current.autostart = cfg.autostart;
         current.rows = cfg.rows;
         current.maxCards = cfg.maxCards;
+        current.stackPaging = cfg.stackPaging;
         current.corner = cfg.corner;
         current.customPos = cfg.customPos;
         current.cardRadius = cfg.cardRadius;
@@ -1943,6 +1981,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 cfg.autostart = v.autostart;
                 cfg.rows = v.rows;
                 cfg.maxCards = v.maxCards;
+                cfg.stackPaging = v.stackPaging;
                 cfg.corner = v.corner;
                 cfg.customPos = v.customPos;
                 cfg.cardRadius = v.cardRadius;
@@ -2105,6 +2144,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     constexpr UINT_PTR kSourceSweepTimer = 0x5F1B;
     int sourceSweepMisses = 0;
     SetTimer(host.Engine(), kSourceSweepTimer, 30000, nullptr);
+
+    // 启动即提醒：不依赖微信检测、不依赖 ready_card 开关，程序一打开就弹这一张引导卡。
+    // 演示模式下跳过，避免干扰堆叠演示；force=true 让勿扰/全屏时也照常提示。
+    if (!demo) {
+        wcn::Notice tip;
+        tip.chat = L"微信通知";
+        tip.summary = L"已启动，右键点击托盘上图标进行设置。";
+        tip.exe = wcn::FindWeChatExe();
+        Deliver(tip, true);
+    }
+
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         // 微信全退后清理默认来源条目（30 秒一轮）
         if (msg.hwnd == host.Engine() && msg.message == WM_TIMER && msg.wParam == kSourceSweepTimer) {
@@ -2346,6 +2396,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 tray.SetTip(tip);
             }
             // 一张"已就绪"通知：让用户确认程序真的在工作，而不是静默挂着。
+            // 依赖微信读取就绪；没检测到微信时不弹这一张。
             if (cfg.readyCard && !readyShown && reader && reader->Reading()) {
                 readyShown = true;
                 wcn::Notice n;
