@@ -33,6 +33,7 @@ struct Notice {
     std::wstring sourceTitle; // 命中的来源标题（命中没有就为空）
     std::wstring sourceImage; // 命中的来源图片路径（覆盖卡片头像，没有就为空）
     bool drag = false;        // true: 测试卡（效果测试），开了「自定义位置」可按住左键拖到任意位置
+    bool demoHold = false;    // true: 演示卡（堆叠翻页），不自动消失
 };
 
 struct WeChatRow {
