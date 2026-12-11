@@ -7,4 +7,4 @@
 #define IDR_DONATE_PNG 130
 
 // 版本号（与 res/app.rc 的 FILEVERSION 保持一致）：诊断报告读不到版本资源时兜底用。
-#define WCN_VERSION_WSTR L"2.4.1"
+#define WCN_VERSION_WSTR L"2.5"
