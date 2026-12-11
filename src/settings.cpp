@@ -180,11 +180,17 @@ enum Hit {
     kOpenLocate,                 // 规则页「点击通知时」卡：跳转到微信会话窗口
     kOpenIndep,                  // 规则页「点击通知时」卡：显示独立会话窗口
     kCardAvatarBtn,               // 规则页「提醒范围」卡第 6 行：通知卡片上显示「获取头像」按钮
+    // 样式页「弹出样式」：标题（只出说明）+ 平铺展开 / 堆叠翻页 两按钮。
+    // 放在枚举末尾，绝不插在带区间长度的成员（kTog0/kMuteRow0/kSourceChipX0 等）后面，避免数值撞车。
+    kTitlePopup,
+    kPopupFlat,
+    kPopupStack,
+    kGitHubLink, // 关于页版本号下方项目主页超链接（放在枚举末尾，避开区间型枚举撞车）
 };
 
 // 滑块上下限：
 //   0 圆角（卡片 60 / 胶囊 34） 1 透明 0–100% 2 模糊 0–50 3 阴影 0–100%
-//   4 高度 40–120 px  5 宽度 200–500 px
+//   4 高度（卡片 95–130 / 胶囊 44–120） 5 宽度 200–500 px
 inline int SliderMax(int idx, bool mac)
 {
     switch (idx) {
@@ -192,7 +198,7 @@ inline int SliderMax(int idx, bool mac)
     case 1: return 100;
     case 2: return 50;
     case 3: return 100;
-    case 4: return kMaxCardHeight;
+    case 4: return mac ? kMaxCardHeightMac : kMaxCardHeight;
     default: return kMaxCardWidth;
     }
 }
@@ -313,7 +319,7 @@ inline void SetSliderValue(AppSettings& st, int idx, float x, const D2D1_RECT_F&
 // 高度有下限（Win11 卡片放不下标题+正文就没意义），切外观后按新形态夹一次
 inline void ClampCardHeight(AppSettings& st)
 {
-    const int lo = SliderMin(4, IsMacStyle(st)), hi = kMaxCardHeight;
+    const int lo = SliderMin(4, IsMacStyle(st)), hi = SliderMax(4, IsMacStyle(st));
     int& h = SlideRef(st, 4);
     h = std::clamp(h, lo, hi);
     int& w = SlideRef(st, 5);
@@ -416,13 +422,13 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     static const HelpTip tipTest{L"效果测试",
                                  L"立刻弹一条演示通知，确认样式和位置。\n"
                                  L"只预览，不改设置，也不影响真实消息。"};
-    static const HelpTip tipCustomPos{L"自定义位置",
-                                      L"点击后立刻弹测试卡：按住左键拖动，\n"
+    static const HelpTip tipCustomPos{L"任意位置",
+                                      L"点一下立刻弹测试卡：按住左键拖动，\n"
                                       L"或用方向键移动（按住Shift键时1px微调）。\n"
                                       L"位置即调即存，通知固定弹在那里。\n"
-                                      L"与「通知位置」互斥，生效时六段置灰；\n"
-                                      L"再点一下或点六段任一角可退出。"};
-    static const HelpTip tipSeconds{L"消息显示时间",
+                                      L"与其余六个位置互斥：生效时六个位置置灰；\n"
+                                      L"再点一下或点任一固定位置可退出。"};
+    static const HelpTip tipSeconds{L"消息显示",
                                     L"通知停留几秒，可填 1–120。\n"
                                     L"卡片和系统通知都按这个时间消失。"};
     static const HelpTip tipTheme{L"主题模式",
@@ -442,6 +448,10 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     static const HelpTip tipThemeTitle{L"主题模式",
                                        L"浅色 / 深色：固定配色。\n"
                                        L"系统：跟随 Windows。随背景：按通知实际背景定文字黑白。"};
+    static const HelpTip tipPopupTitle{L"弹出样式",
+                                       L"平铺展开 = 多张通知卡依次往上叠着排。\n"
+                                       L"堆叠翻页 = 多张卡叠成一摞，鼠标停在卡上\n"
+                                       L"滚滚轮翻牌（只有最前一张显示正文）。"};
     static const HelpTip tipShowDetail{L"显示通知内容",
                                        L"开启后，通知里显示会话名（谁发来的），\n"
                                        L"下面的头像和消息也才有意义。\n"
@@ -475,13 +485,13 @@ const HelpTip* HelpFor(int hit, int mode = -1)
                                       L"开启「免打扰会话也提醒」后生效。"};
     static const HelpTip tipMore{L"更多设置选项",
                                  L"卡片样式、位置、提醒范围、开机自启。"};
-    static const HelpTip tipCards{L"同屏最多几张",
+    static const HelpTip tipCards{L"同屏最多",
                                   L"同屏最多叠几张卡片，可填 1–20。\n"
                                   L"超出后最旧的一张先消失，不会丢消息。"};
     static const HelpTip tipCorner{L"卡片位置",
-                                   L"贴哪个角弹出，可选四角或上下居中。\n"
-                                   L"多屏时贴主屏。与「自定义位置」互斥：\n"
-                                   L"自定义生效时此项置灰，点任一角即退出自定义。"};
+                                   L"贴哪个位置弹出：四角、上下居中或任意位置。\n"
+                                   L"多屏时贴主屏。与「任意位置」互斥：\n"
+                                   L"任意位置生效时此项置灰，点任一位置即可退出。"};
     static const HelpTip tipPauseHover{L"悬停时不消失通知",
                                        L"鼠标停在卡片上时卡片不会自动消失，\n"
                                        L"移开继续倒计时，方便读完长消息。"};
@@ -572,8 +582,12 @@ const HelpTip* HelpFor(int hit, int mode = -1)
                                         L"有新版会提示是否下载，确认后自动\n"
                                         L"替换并重启；旧版会留一份 .backup。\n"
                                         L"需要能访问 github.com。"};
+    static const HelpTip tipGitHub{L"项目主页",
+                                   L"打开 GitHub 项目主页：\n"
+                                   L"github.com/Amo-1212/wechat-notify-pc\n"
+                                   L"可查看源码、提问题、下载最新版。"};
     static const HelpTip tipHeight{L"高度",
-                                   L"通知卡片的高度（卡片 80–120、胶囊 44–120 px）。\n"
+                                   L"通知卡片的高度（卡片 95–130、胶囊 44–120 px）。\n"
                                    L"调高能多显示几行消息，胶囊默认 68。\n"
                                    L"卡片、胶囊、自定义各存一套。"};
     static const HelpTip tipWidth{L"宽度",
@@ -683,6 +697,9 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     case kRowCustom: return &tipCustom;
     case kTitleMode: return &tipModeTitle;
     case kTitleTheme: return &tipThemeTitle;
+    case kTitlePopup:
+    case kPopupFlat:
+    case kPopupStack: return &tipPopupTitle;
     case kTest: return &tipTest;
     case kCustomPos: return &tipCustomPos;
     case kSeconds: return &tipSeconds;
@@ -692,6 +709,7 @@ const HelpTip* HelpFor(int hit, int mode = -1)
     case kOpenConfig: return &tipOpenCfg;
     case kOpenLog: return &tipOpenLog;
     case kCheckUpdate: return &tipCheckUpdate;
+    case kGitHubLink: return &tipGitHub;
     case kMore: return &tipMore;
     case kMuteNav: return &tipMute;
     case kWatchNav: return &tipWatch;
@@ -885,9 +903,10 @@ struct Panel {
     D2D1_RECT_F rHelp{};     // 说明浮层的实际位置（点它只关浮层，不触发下面的控件）
 
     // 控件区域（DIP）
-    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenCfg{}, rOpenLog{}, rCheckUpdate{};
+    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenCfg{}, rOpenLog{}, rCheckUpdate{}, rGitHubLink{};
     // 样式页第 1 张大卡：四组「标题行 + 按钮行」，标题各占一行
-    D2D1_RECT_F rTitleMode{}, rTitleTheme{}, rTitlePos{}, rTitleName{}, rTitleOpen{};
+    D2D1_RECT_F rTitleMode{}, rTitleTheme{}, rTitlePos{}, rTitleName{}, rTitleOpen{}, rTitlePopup{};
+    D2D1_RECT_F rPopup[2]{};
     D2D1_RECT_F rTab[kTabCount]{}; // 左侧 Tab（样式 / 隐私 / 头像 / 名单 / 规则）
     D2D1_RECT_F rListSeg[3]{}; // 名单页内分段（超关注 / 不显示 / 会话中的内容）
     // 更多设置选项页
@@ -1093,13 +1112,14 @@ UpdateCheck g_updateCheck;
 // 每页的尺寸（DIP）
 void PanelSize(int m, int& w, int& h)
 {
-    // v2.1：Tab 从顶部横排改成左侧竖排（rail 80 宽 + 12 右边距），内容区整体右移，
-    // 窗口随之加宽：310 + 90 = 400，内容卡宽仍是 276（原来 278），各页排布几乎不用动。
+    // v2.1：Tab 从顶部横排改成左侧竖排（rail 80 宽 + 12 右边距），内容区整体右移。
+    // 2026-12-11：所有设置页统一加宽到 480（原 400），内容卡宽 356（原 276），
+    // 样式页四组控件改「标签在左、按钮在右」横排，宽出来的一半给按钮区。
     const bool tabbed =
         m == kSettings || m == kAdvanced || m == kMuted || m == kWatched || m == kContent || m == kAvatars ||
         m == kPrivacy || m == kSources;
-    // 「实现原理」是纯阅读页：比别的页宽 80，14px 正文一行能放 28 个汉字；打赏页同款版式
-    w = m == kPrinciple || m == kDonate ? 480 : ((tabbed || m == kAbout) ? 400 : 310); // 其余设置页宽度统一，名单页不再更宽
+    // 「实现原理」纯阅读页与打赏页原本就 480；其余设置页统一加到 480。
+    w = (tabbed || m == kAbout || m == kPrinciple || m == kDonate) ? 480 : 310;
     // 「关注的会话」页比「不显示的会话」页高 56：多一张「只显示关注的会话」开关卡
     // 设置页第 3 栏是「消息显示时间 / 同屏张数 / 卡片位置」（128 + 12）；对应从更多设置选项页移除
     // 「悬停时不消失通知」从设置页挪到更多设置选项页：设置页 -36（640→604），更多页 +32（482→514）
@@ -1121,7 +1141,8 @@ void PanelSize(int m, int& w, int& h)
     case kPrivacy: h = 580; break;   // 通知显示内容（3 个开关）
     case kSources: h = 580; break;   // 识别按钮 + 实例列表 + 标题/选图/删除
     case kDonate: h = 392; break;    // 说明页同款版式：卡片 + 文案 + 分隔线 + 二维码
-    default: h = 288; break;         // 关于：删图标/标题后整体上移，三按钮同行 + 按钮上方两行状态
+    case kAbout: h = 312; break;     // 关于：版本号下方加项目主页链接（+24），三按钮同行 + 按钮上方两行状态
+    default: h = 288; break;
     }
 }
 
@@ -1414,6 +1435,8 @@ void Panel::Layout()
         return;
 
     if (mode == kAbout) {
+        // 项目主页链接：版本号（y=150）下方，与正文左对齐，点击用浏览器打开。
+        rGitHubLink = D2D1::RectF(pad + 12, 170, pad + 12 + 300, 190);
         // 三个按钮同一行，检查更新在最右；卡片内左右各留 12，按钮间距 10。
         // 按钮贴底；上方 48px 留给两行更新状态（H=316），状态文字随按钮上移。
         const float by = float(H - 62), bw = (cardW - 44) / 3;
@@ -1751,53 +1774,62 @@ void Panel::Layout()
         return;
     }
 
-    // 样式页第 1 张大卡改成 8 行：
-    //   行 1/2：通知模式（标题独占一行 + 4 段按钮：卡片 / 胶囊 / 系统 / 自定义）
-    //   行 3/4：主题模式（标题独占一行 + 4 段按钮：浅色 / 深色 / 系统 / 随系统）
-    //   行 5/6：通知位置（标题独占一行 + 6 段按钮铺满整行）
-    //   行 7/8：消息显示时间 / 同屏最多几张，右侧竖条拆两块：上「自定义位置」下「效果测试」
-    // 行高：标题 20 + 标题到按钮 5 + 按钮 30；组与组之间 8
+    // 样式页第 1 张大卡（2026-12-11 重排）：前四组改为「标签在左、按钮在右」同一行：
+    //   通知模式（4 段）/ 主题模式（4 段）/ 弹出样式（2 段：平铺展开、堆叠翻页）/ 通知位置（两行 7 格）
+    //   末行：消息显示时间 / 同屏最多几张，右侧竖条只留「效果测试」（「任意位置」已并入通知位置按钮区）
+    // 每组：按钮高 30、组间距 8；行高比原来「标题独占一行」省一半，容得下新增的弹出样式。
     const float cardTop = 68;
     const float right = cardX + cardW - 16;
-    const float titleH = 20, titleGap = 5, btnH = 30, groupGap = 6;
-    float rowTop = cardTop + 8; // 卡内顶部留白 8 → 文字到卡边 14px（压缩 40px 容进 580）
+    const float btnH = 30, groupGap = 8, labelW = 72, labelGap = 8;
+    float rowTop = cardTop + 8; // 卡内顶部留白 8 → 文字到卡边 14px
+    const float segX = innerX + labelW + labelGap; // 按钮区起点（标签右侧）
+    const float segW4 = (right - segX - 12) / 4;
 
-    // 行 1/2：通知模式
-    rTitleMode = D2D1::RectF(innerX, rowTop, innerX + 56, rowTop + titleH);
-    rowTop += titleH + titleGap;
-    const float segGap = 4, segW = (right - innerX - segGap * 3) / 4;
+    auto putLabel = [&](D2D1_RECT_F& r) { r = D2D1::RectF(innerX, rowTop, innerX + labelW, rowTop + btnH); };
+
+    // 通知模式：卡片 / 胶囊 / 系统 / 自定义
+    putLabel(rTitleMode);
     for (int i = 0; i < 4; ++i)
-        rMode[i] = D2D1::RectF(innerX + (segW + segGap) * i, rowTop, innerX + (segW + segGap) * i + segW, rowTop + btnH);
+        rMode[i] = D2D1::RectF(segX + (segW4 + 4) * i, rowTop, segX + (segW4 + 4) * i + segW4, rowTop + btnH);
     rowTop += btnH + groupGap;
 
-    // 行 3/4：主题模式
-    rTitleTheme = D2D1::RectF(innerX, rowTop, innerX + 56, rowTop + titleH);
-    rowTop += titleH + titleGap;
+    // 主题模式：浅色 / 深色 / 系统 / 随背景
+    putLabel(rTitleTheme);
     for (int i = 0; i < 4; ++i)
-        rSeg[i] = D2D1::RectF(innerX + (segW + segGap) * i, rowTop, innerX + (segW + segGap) * i + segW, rowTop + btnH);
+        rSeg[i] = D2D1::RectF(segX + (segW4 + 4) * i, rowTop, segX + (segW4 + 4) * i + segW4, rowTop + btnH);
     rowTop += btnH + groupGap;
 
-    // 行 5/6：通知位置（六段铺满整行）
-    rTitlePos = D2D1::RectF(innerX, rowTop, innerX + 56, rowTop + titleH);
-    rowTop += titleH + titleGap;
-    const float cGap = 4, cW = (right - innerX - cGap * 5) / 6;
-    for (int i = 0; i < 6; ++i)
-        rCorner[i] = D2D1::RectF(innerX + (cW + cGap) * i, rowTop, innerX + (cW + cGap) * i + cW, rowTop + btnH);
+    // 弹出样式：平铺展开 / 堆叠翻页（放通知位置上方）
+    putLabel(rTitlePopup);
+    const float pW = (right - segX - 4) / 2;
+    for (int i = 0; i < 2; ++i)
+        rPopup[i] = D2D1::RectF(segX + (pW + 4) * i, rowTop, segX + (pW + 4) * i + pW, rowTop + btnH);
     rowTop += btnH + groupGap;
 
-    // 行 7/8：名称位置已搬到「来源」页第一行，这里清掉矩形，别让旧命中残留
+    // 通知位置：两行 7 格。第一行 左上/左下/右上/右下；第二行 中上/中下/任意位置。
+    // 每行按 4 格铺满按钮区（与通知模式对齐）；「任意位置」占第二行后 2 格，右边界对齐第一行。
+    putLabel(rTitlePos);
+    const float posRow2 = rowTop + btnH + 4; // 两行之间留 4
+    rTitlePos.bottom = posRow2 + btnH;       // 标签跨两行，便于垂直居中
+    for (int i = 0; i < 4; ++i)
+        rCorner[i] = D2D1::RectF(segX + (segW4 + 4) * i, rowTop, segX + (segW4 + 4) * i + segW4, rowTop + btnH);
+    rCorner[4] = D2D1::RectF(segX, posRow2, segX + segW4, posRow2 + btnH);
+    rCorner[5] = D2D1::RectF(segX + segW4 + 4, posRow2, segX + 2 * segW4 + 4, posRow2 + btnH);
+    rCustomPos = D2D1::RectF(segX + 2 * (segW4 + 4), posRow2, right, posRow2 + btnH);
+    rowTop = posRow2 + btnH + groupGap;
+
+    // 名称位置已搬到「来源」页第一行，这里清掉矩形，别让旧命中残留
     rTitleName = D2D1::RectF(0, 0, 0, 0);
     for (int i = 0; i < 4; ++i)
         rNamePos[i] = D2D1::RectF(-1, -1, -1, -1);
 
-    // 行 9/10：消息显示时间、同屏最多几张；右边竖条拆成上下两块：上=「自定义位置」，下=「效果测试」
+    // 行 9/10：消息显示、同屏最多；右边竖条现在只放「效果测试」（「自定义位置」已并入通知位置按钮区）
     const float cntY = rowTop;
     const float cnt2Y = cntY + 40;
-    rCustomPos = D2D1::RectF(right - 80, cntY, right, cntY + 30);
-    rTest = D2D1::RectF(right - 80, cntY + 38, right, cnt2Y + 28);
-    const float inputRight = rTest.left - 34;
-    rSec = D2D1::RectF(inputRight - 44, cntY, inputRight, cntY + 28);
-    rCards = D2D1::RectF(inputRight - 44, cnt2Y, inputRight, cnt2Y + 28);
+    rTest = D2D1::RectF(right - 80, cntY, right, cnt2Y + 28);
+    // 输入框左对齐到上方按钮区起点 segX（与通知模式/弹出样式等按钮左边缘齐平）
+    rSec = D2D1::RectF(segX, cntY, segX + 44, cntY + 28);
+    rCards = D2D1::RectF(segX, cnt2Y, segX + 44, cnt2Y + 28);
 
     // 「悬停时不消失通知」已移到更多设置选项页，这里清掉旧命中
     rTog[0] = D2D1::RectF(-1, -1, -1, -1);
@@ -2576,6 +2608,8 @@ int Panel::HitTest(float x, float y) const
     if (mode == kPrinciple) // 纯说明页：除了关闭按钮什么都点不到
         return kNone;
     if (mode == kAbout) {
+        if (InRect(rGitHubLink, x, y))
+            return kGitHubLink;
         if (InRect(rOpenCfg, x, y))
             return kOpenConfig;
         if (InRect(rOpenLog, x, y))
@@ -2746,6 +2780,9 @@ int Panel::HitTest(float x, float y) const
     for (int i = 0; i < 4; ++i)
         if (InRect(rMode[i], x, y))
             return kRowCard + i;
+    for (int i = 0; i < 2; ++i)
+        if (InRect(rPopup[i], x, y))
+            return kPopupFlat + i;
     for (int i = 0; i < kSlideCount; ++i)
         if (rSlideVal[i].right > rSlideVal[i].left && InRect(rSlideVal[i], x, y))
             return kSliderVal0 + i;
@@ -2875,6 +2912,15 @@ int Panel::HitTestHelp(float x, float y) const
                     return kSegLight + i;
             return kSegLight;
         }
+        // 「弹出样式」标签与按钮行（标签只出说明；按钮点击走 HitTest，悬停也出说明）
+        if (band(rTitlePopup, 2))
+            return kTitlePopup;
+        if (y >= rPopup[0].top - 4 && y <= rPopup[0].bottom + 4) {
+            for (int i = 0; i < 2; ++i)
+                if (x >= rPopup[i].left && x <= rPopup[i].right)
+                    return kPopupFlat + i;
+            return kPopupFlat;
+        }
     }
     return kNone;
 }
@@ -2937,6 +2983,9 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
     case kRowCustom: return rMode[hit - kRowCard];
     case kTitleMode: return rTitleMode;
     case kTitleTheme: return rTitleTheme;
+    case kTitlePopup: return rTitlePopup;
+    case kPopupFlat:
+    case kPopupStack: return D2D1::RectF(rPopup[0].left, rPopup[0].top, rPopup[1].right, rPopup[0].bottom);
     case kTest: return rTest;
     case kCustomPos: return rCustomPos;
     case kSeconds: return rSec;
@@ -2950,6 +2999,7 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
     case kOpenConfig: return rOpenCfg;
     case kOpenLog: return rOpenLog;
     case kCheckUpdate: return rCheckUpdate;
+    case kGitHubLink: return rGitHubLink;
     case kMore: return rMore;
     case kBack: return rBack;
     case kCardsField: return rCards;
@@ -3275,6 +3325,22 @@ void Panel::Paint()
         Text(std::wstring(L"版本 v") + WCN_VERSION_WSTR, pad + 12, 150, 240, 18, fSmall.Get(), text.Get());
         Text(L"作者：阿阿阿默〃", pad + 12, 150, W - pad * 2 - 24, 18, fSmall.Get(), sub.Get(),
              DWRITE_TEXT_ALIGNMENT_TRAILING);
+        // 项目主页超链接：蓝色文字（无下划线），鼠标移上去变亮（配色用固定蓝，不随主题 accent 绿）。
+        {
+            const std::wstring url = L"github.com/Amo-1212/wechat-notify-pc";
+            ComPtr<ID2D1SolidColorBrush> linkBrush;
+            rt->CreateSolidColorBrush(hover == kGitHubLink ? D2D1::ColorF(0.30f, 0.62f, 1.0f)
+                                                          : D2D1::ColorF(0.12f, 0.45f, 0.90f),
+                                      linkBrush.GetAddressOf());
+            fSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            ComPtr<IDWriteTextLayout> linkLayout;
+            if (SUCCEEDED(dwrite->CreateTextLayout(url.c_str(), UINT(url.size()), fSmall.Get(),
+                                                   rGitHubLink.right - rGitHubLink.left,
+                                                   rGitHubLink.bottom - rGitHubLink.top,
+                                                   linkLayout.GetAddressOf())) && linkLayout) {
+                rt->DrawTextLayout(D2D1::Point2F(rGitHubLink.left, rGitHubLink.top), linkLayout.Get(), linkBrush.Get());
+            }
+        }
 
         auto btn = [&](const D2D1_RECT_F& r, const std::wstring& label, bool hot) {
             rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), hot ? ctrlBg.Get() : card.Get());
@@ -4145,13 +4211,13 @@ void Panel::Paint()
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardX, y, cardX + cardW, y + h), 8, 8), border.Get(), 1.0f);
         };
 
-        // 大卡：8 行 —— 通知模式(1/2) + 主题模式(3/4) + 通知位置(5/6) + 时间/张数(7/8)
+        // 大卡：标签在左、按钮在右四组（通知模式/主题模式/通知位置/弹出样式）+ 时间/张数
         // 位置一律从 Layout() 存下的矩形反推：绘制和命中用的是同一套坐标，不会再错行
         const float cardTop = 68;
         drawCard(cardTop, rCards.bottom + 11 - cardTop);
 
-        // 行 1：通知模式（标题独占一行）
-        Text(L"通知模式", rTitleMode.left, rTitleMode.top, 56, rTitleMode.bottom - rTitleMode.top, fBody.Get(), text.Get());
+        // 行 1：通知模式（标签在左）
+        Text(L"通知模式", rTitleMode.left, rTitleMode.top + 8, rTitleMode.right - rTitleMode.left, 18, fBody.Get(), text.Get());
         // 行 2：卡片 / 胶囊 / 系统 / 自定义（四段铺满整行）
         {
             const D2D1_RECT_F all = D2D1::RectF(rMode[0].left, rMode[0].top, rMode[3].right, rMode[0].bottom);
@@ -4171,8 +4237,8 @@ void Panel::Paint()
             }
         }
 
-        // 行 3：主题模式（标题独占一行）
-        Text(L"主题模式", rTitleTheme.left, rTitleTheme.top, 72, rTitleTheme.bottom - rTitleTheme.top, fBody.Get(), text.Get());
+        // 行 2：主题模式（标签在左）
+        Text(L"主题模式", rTitleTheme.left, rTitleTheme.top + 8, rTitleTheme.right - rTitleTheme.left, 18, fBody.Get(), text.Get());
         // 行 4：浅色 / 深色 / 系统 / 随背景（四段铺满整行）
         {
             const D2D1_RECT_F all = D2D1::RectF(rSeg[0].left, rSeg[0].top, rSeg[3].right, rSeg[0].bottom);
@@ -4192,15 +4258,21 @@ void Panel::Paint()
             }
         }
 
-        // 行 5：通知位置（小标题独占一行，黑字，跟「主题模式」一致）
-        Text(L"通知位置", rTitlePos.left, rTitlePos.top, 56, rTitlePos.bottom - rTitlePos.top, fBody.Get(), text.Get());
-        // 行 6：六段位置按钮（铺满整行）
+        // 通知位置（标签在左，跨两行垂直居中）
         {
-            const D2D1_RECT_F all = D2D1::RectF(rCorner[0].left, rCorner[0].top, rCorner[5].right, rCorner[0].bottom);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(all, 8, 8), ctrlBg.Get());
-            const wchar_t* labels[6] = {L"左上", L"左下", L"中上", L"中下", L"右上", L"右下"};
-            const int cornerOf[6] = {0, 3, 4, 5, 2, 1};
-            const bool locked = st.customPos; // 自定义位置生效时六段互斥失效：整体置灰、不显示选中态
+            const float labelY = rTitlePos.top + (rTitlePos.bottom - rTitlePos.top - 18) / 2;
+            Text(L"通知位置", rTitlePos.left, labelY, rTitlePos.right - rTitlePos.left, 18, fBody.Get(), text.Get());
+        }
+        // 两行 7 格：第一行 左上/左下/右上/右下，第二行 中上/中下/任意位置（原「自定义位置」并入此处）
+        {
+            const D2D1_RECT_F all1 = D2D1::RectF(rCorner[0].left, rCorner[0].top, rCorner[3].right, rCorner[0].bottom);
+            const D2D1_RECT_F all2 = D2D1::RectF(rCorner[4].left, rCorner[4].top, rCustomPos.right, rCorner[4].bottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(all1, 8, 8), ctrlBg.Get());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(all2, 8, 8), ctrlBg.Get());
+            const wchar_t* labels[6] = {L"左上", L"左下", L"右上", L"右下", L"中上", L"中下"};
+            const int cornerOf[6] = {0, 3, 2, 1, 4, 5};
+            const bool locked = st.customPos; // 「任意位置」生效时六个位置互斥失效：置灰、不显示选中态
+            const D2D1_COLOR_F disabled = D2D1::ColorF(p.sub.r, p.sub.g, p.sub.b, 0.45f * p.sub.a);
             for (int i = 0; i < 6; ++i) {
                 const bool on = !locked && st.corner == cornerOf[i];
                 if (on) {
@@ -4208,35 +4280,55 @@ void Panel::Paint()
                     rt->DrawRoundedRectangle(D2D1::RoundedRect(rCorner[i], 8, 8), border.Get(), 1.0f);
                 }
                 ComPtr<ID2D1SolidColorBrush> fg;
-                const D2D1_COLOR_F disabled = D2D1::ColorF(p.sub.r, p.sub.g, p.sub.b, 0.45f * p.sub.a);
                 rt->CreateSolidColorBrush(on ? p.accent : (locked ? disabled : (hover == kCorner0 + i ? p.text : p.sub)),
                                           fg.GetAddressOf());
                 Text(labels[i], rCorner[i].left, rCorner[i].top, rCorner[i].right - rCorner[i].left,
                      rCorner[i].bottom - rCorner[i].top, fSmall.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
+            // 第 7 格「任意位置」：复用 kCustomPos 命中/开关逻辑，样式与其余格一致
+            {
+                const bool on = st.customPos;
+                if (on) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(rCustomPos, 8, 8), ctrlSel.Get());
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(rCustomPos, 8, 8), border.Get(), 1.0f);
+                }
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(on ? p.accent : (hover == kCustomPos ? p.text : p.sub), fg.GetAddressOf());
+                Text(L"任意位置", rCustomPos.left, rCustomPos.top, rCustomPos.right - rCustomPos.left,
+                     rCustomPos.bottom - rCustomPos.top, fSmall.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
         }
 
-        // 行 7：消息显示时间（右侧是竖着跨两行的「效果测试」）
-        Text(L"消息显示时间", cardX + 16, rSec.top, 150, 28, fBody.Get(), text.Get());
+        // 行 4：弹出样式（平铺展开 / 堆叠翻页）——替代原托盘里的两个堆叠入口
+        Text(L"弹出样式", rTitlePopup.left, rTitlePopup.top + 8, rTitlePopup.right - rTitlePopup.left, 18, fBody.Get(), text.Get());
+        {
+            const D2D1_RECT_F all = D2D1::RectF(rPopup[0].left, rPopup[0].top, rPopup[1].right, rPopup[0].bottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(all, 8, 8), ctrlBg.Get());
+            const wchar_t* labels[2] = {L"平铺展开", L"堆叠翻页"};
+            for (int i = 0; i < 2; ++i) {
+                const bool on = i ? st.stackPaging : !st.stackPaging;
+                if (on) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(rPopup[i], 8, 8), ctrlSel.Get());
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(rPopup[i], 8, 8), border.Get(), 1.0f);
+                }
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(on ? p.accent : (hover == kPopupFlat + i ? p.text : p.sub), fg.GetAddressOf());
+                Text(labels[i], rPopup[i].left, rPopup[i].top, rPopup[i].right - rPopup[i].left,
+                     rPopup[i].bottom - rPopup[i].top, fSmall.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+
+        // 末行：消息显示（右侧是竖着跨两行的「效果测试」）
+        Text(L"消息显示", cardX + 16, rSec.top, 150, 28, fBody.Get(), text.Get());
         DrawInput(rSec, 1, secText, p);
         Text(L"秒", rSec.right + 4, rSec.top, 18, rSec.bottom - rSec.top, fBody.Get(), sub.Get());
 
-        // 行 8：同屏最多几张
-        Text(L"同屏最多几张", cardX + 16, rCards.top, 150, 28, fBody.Get(), text.Get());
+        // 行 8：同屏最多
+        Text(L"同屏最多", cardX + 16, rCards.top, 150, 28, fBody.Get(), text.Get());
         DrawInput(rCards, 3, cardsText, p);
         Text(L"张", rCards.right + 4, rCards.top, 18, rCards.bottom - rCards.top, fBody.Get(), sub.Get());
 
-        // 右侧竖条拆两块：上「自定义位置」（开关，开=accent），下「效果测试」
-        {
-            const bool on = st.customPos;
-            const bool hot = hover == kCustomPos;
-            rt->FillRoundedRectangle(D2D1::RoundedRect(rCustomPos, 8, 8), on ? ctrlSel.Get() : ctrlBg.Get());
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(rCustomPos, 8, 8), border.Get(), 1.0f);
-            ComPtr<ID2D1SolidColorBrush> fg;
-            rt->CreateSolidColorBrush(on ? p.accent : (hot ? p.text : p.sub), fg.GetAddressOf());
-            Text(L"自定义位置", rCustomPos.left, rCustomPos.top, rCustomPos.right - rCustomPos.left,
-                 rCustomPos.bottom - rCustomPos.top, fSmall.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
+        // 右侧竖条：效果测试（原上半块「自定义位置」已并入通知位置按钮区）
         {
             const bool hot = hover == kTest;
             rt->FillRoundedRectangle(D2D1::RoundedRect(rTest, 8, 8), hot ? ctrlBg.Get() : ctrlSel.Get());
@@ -4684,11 +4776,13 @@ void Panel::OnMouseMove(int px, int py)
     }
     const bool hand = hit == kClose || hit == kMore || hit == kBack || hit == kTest || hit == kCustomPos || hit == kAutostart ||
                       hit == kCardAvatarBtn ||
-                      hit == kOpenConfig || hit == kOpenLog || hit == kCheckUpdate || hit == kMuteNav || hit == kWatchNav ||
+                      hit == kOpenConfig || hit == kOpenLog || hit == kCheckUpdate || hit == kGitHubLink ||
+                      hit == kMuteNav || hit == kWatchNav ||
                       hit == kAddKeyword || hit == kWatchOnly || hit == kCountRefresh || hit == kListScroll ||
                       hit == kAvatarOpenDir || hit == kAvatarGrabAll || hit == kAvatarClear ||
                       hit == kOpenLocate || hit == kOpenIndep ||
                       (hit >= kRowCard && hit <= kRowCustom) || (hit >= kSegLight && hit <= kSegAdaptive) ||
+                      (hit >= kPopupFlat && hit <= kPopupStack) ||
                       (hit >= kCorner0 && hit < kCorner0 + 6) || (hit >= kTog0 && hit < kTog0 + 17) ||
                       (hit >= kSliderRadius && hit <= kSliderWidth) ||
                       (hit >= kMuteRow0 && hit < kMuteRow0 + int(rMuteRow.size()));
@@ -4996,6 +5090,17 @@ void Panel::OnUp(int px, int py)
             changed(st);
         break;
     }
+    case kPopupFlat:
+    case kPopupStack: {
+        const bool want = hit == kPopupStack;
+        if (st.stackPaging != want) {
+            st.stackPaging = want;
+            if (changed)
+                changed(st);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    }
     case kTest:
         if (preview)
             preview();
@@ -5162,7 +5267,7 @@ void Panel::OnUp(int px, int py)
     case kCorner0 + 3:
     case kCorner0 + 4:
     case kCorner0 + 5: {
-        const int cornerOf[6] = {0, 3, 4, 5, 2, 1};
+        const int cornerOf[6] = {0, 3, 2, 1, 4, 5};
         const int corner = cornerOf[hit - kCorner0];
         bool dirty = false;
         if (st.customPos) {
@@ -5250,6 +5355,9 @@ void Panel::OnUp(int px, int py)
         break;
     case kOpenLog:
         ShellExecuteW(nullptr, L"open", AppDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case kGitHubLink:
+        ShellExecuteW(nullptr, L"open", L"https://github.com/Amo-1212/wechat-notify-pc", nullptr, nullptr, SW_SHOWNORMAL);
         break;
     case kCheckUpdate:
         if (checkUpdatePhase_ == 1)
