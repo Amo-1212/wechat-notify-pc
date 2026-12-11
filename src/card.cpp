@@ -42,6 +42,13 @@ constexpr float kW = 364, kH = 120, kRadius = 8, kShadow = 20, kGap = 8, kMargin
 // Mac 风格：宽度与卡片一致，高度按旧比例缩小；背景复用卡片配色，四角用连续曲率圆角。
 constexpr float kWm = 360, kHm = 68, kRadiusMac = 25, kShadowMac = 10, kGapMac = kGap;
 
+// 堆叠翻页（Atrium 风格）：滚轮给速度 → 摩擦衰减 → 临界阻尼弹簧吸附整卡；首尾少量越界再弹回。
+// 参数与 Atrium 的 notification_paint.cpp 同量级（push 6.5 / friction 5.5 / spring 110 / overrun 8）。
+constexpr float kStPush = 6.0f, kStFriction = 5.5f, kStCoast = 2.5f, kStSpring = 110.0f, kStOverrun = 7.0f;
+constexpr float kStPeek = 12.0f, kStLift = 22.0f; // 后面卡露边 / 翻走卡抬升（DIP）
+constexpr ULONGLONG kStFollowMs = 90;             // 触控板细步：停手 90ms 后吸附
+constexpr ULONGLONG kStPushThrottleMs = 250;      // 两次翻页最小间隔，防连滚时“一直闪”
+
 DWORD GetDpi()
 {
     DPI_AWARENESS_CONTEXT ctx = GetThreadDpiAwarenessContext();
@@ -675,8 +682,10 @@ struct ToastHost::Item {
     Canvas canvas;
     float x = 0, y = 0, yTarget = 0;
     float alpha = 0, alphaTarget = 1;
+    float content = 1, contentTarget = 1; // 堆叠翻页：最前卡画正文，后面卡只露玻璃边
     int remainingMs = 6000;
     bool hover = false, closeHover = false, muteHover = false, avatarHover = false, dying = false, placed = false, needPaint = true, iconTried = false;
+    bool demoHold = false;    // 演示卡（堆叠翻页）：不自动消失，便于慢慢翻
     bool drag = false;        // 测试卡（效果测试）：开了「自定义位置」才能按住左键拖动
     bool dragging = false;    // 拖动进行中
     bool dragMoved = false;   // 这次按住已经真的移动过（超过阈值，松手算拖动不算点击）
@@ -732,6 +741,15 @@ bool ToastHost::Create(HINSTANCE instance)
     // 隐藏窗口的图标点下去毫无反应。
     ShowWindow(engine_, SW_SHOWNOACTIVATE);
     SetTimer(engine_, 1, 15, nullptr);
+    // 滚轮走 Raw Input：卡片是 WS_EX_NOACTIVATE，普通 WM_MOUSEWHEEL 只发给焦点窗口，收不到。
+    // RIDEV_INPUTSINK 让未获焦时也能收到；EngineProc 里只把落在卡片窗口上的滚轮转给堆叠。
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 1; // Generic Desktop Controls
+    rid.usUsage = 2;     // Mouse
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = engine_;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+        Log(L"card: RegisterRawInputDevices 失败 %u（堆叠翻页滚轮不可用）", GetLastError());
     return true;
 }
 
@@ -855,8 +873,9 @@ void ToastHost::Show(Notice notice)
     const int defW = mac ? kWm : kW;
     const int defH = mac ? kHm : kH;
     const int minH = mac ? kMinCardHeightMac : kMinCardHeightCard;
+    const int maxH = mac ? kMaxCardHeightMac : kMaxCardHeight;
     const int wantW = std::clamp(options_.width > 0 ? options_.width : defW, kMinCardWidth, kMaxCardWidth);
-    const int wantH = std::clamp(options_.height > 0 ? options_.height : defH, minH, kMaxCardHeight);
+    const int wantH = std::clamp(options_.height > 0 ? options_.height : defH, minH, maxH);
     item->cardW = int(std::lround(wantW * scale_));
     item->cardH = int(std::lround(wantH * scale_));
     const int margin = int(std::lround((mac ? kShadowMac : kShadow) * scale_));
@@ -864,6 +883,7 @@ void ToastHost::Show(Notice notice)
     item->pageH = item->cardH + margin * 2;
     item->remainingMs = std::max(1000, options_.timeoutSec * 1000);
     item->drag = notice.drag;
+    item->demoHold = notice.demoHold;
 
     if (!painter_->EnsureFormats(scale_))
         return;
@@ -1002,6 +1022,113 @@ void ToastHost::DismissAll()
         Dismiss(*item);
 }
 
+bool ToastHost::IsCardWindow(HWND h) const
+{
+    for (const auto& it : items_)
+        if (it->hwnd && it->hwnd == h)
+            return true;
+    return false;
+}
+
+void ToastHost::PushStack(int wheelDelta)
+{
+    // 「任意位置」+ 堆叠翻页可共存：自定义位置也允许滚轮翻牌。
+    if (!options_.stackPaging)
+        return;
+    // 只数活卡：翻页索引 = 从最新(0)到最旧(n-1)，与 Relayout 的 i 相反。
+    size_t n = 0;
+    for (const auto& it : items_)
+        if (!it->dying)
+            ++n;
+    if (n < 2 || wheelDelta == 0)
+        return;
+    const float last = float(n - 1);
+
+    // 整格滚轮（>= WHEEL_DELTA）：250ms 节流，防光标停在卡上时别处滚动被
+    // RIDEV_INPUTSINK 全局捕获后连续误翻。去掉了「首次激活」门槛——第一下即翻。
+    if (std::abs(wheelDelta) >= WHEEL_DELTA) {
+        const ULONGLONG now = GetTickCount64();
+        if (stackLastPush_ && now - stackLastPush_ < kStPushThrottleMs)
+            return;
+        stackLastPush_ = now;
+    }
+
+    if (std::abs(wheelDelta) < WHEEL_DELTA) {
+        float step = -float(wheelDelta) / WHEEL_DELTA;
+        if (stackPos_ + step < 0 || stackPos_ + step > last)
+            step *= 0.35f;
+        stackPos_ = std::clamp(stackPos_ + step, -0.3f, last + 0.3f);
+        stackVel_ = 0;
+        stackGoal_ = -1;
+        stackMoving_ = true;
+        stackFollow_ = GetTickCount64();
+        Relayout();
+        return;
+    }
+    stackFollow_ = 0;
+    if (!stackMoving_ || stackGoal_ >= 0)
+        stackFrom_ = int(std::lround(std::clamp(stackPos_, 0.f, last)));
+    float push = -float(wheelDelta) / WHEEL_DELTA * kStPush;
+    if ((push < 0 && stackPos_ <= 0.01f) || (push > 0 && stackPos_ >= last - 0.01f))
+        push *= 0.35f;
+    if ((push > 0) != (stackVel_ > 0))
+        stackVel_ = 0;
+    stackVel_ += push;
+    stackGoal_ = -1;
+    stackMoving_ = true;
+    Relayout();
+}
+
+bool ToastHost::StepStack(float dtMs)
+{
+    if (!stackMoving_)
+        return false;
+    size_t n = 0;
+    for (const auto& it : items_)
+        if (!it->dying)
+            ++n;
+    const float last = float(n ? n - 1 : 0);
+    const float t = std::clamp(dtMs, 0.f, 50.f) / 1000.f;
+    if (stackFollow_) {
+        if (GetTickCount64() - stackFollow_ < kStFollowMs)
+            return true;
+        stackFollow_ = 0;
+        stackGoal_ = std::clamp(std::round(stackPos_), 0.f, last);
+    }
+    const bool out = stackPos_ < 0 || stackPos_ > last;
+    if (stackGoal_ < 0 && !out && std::fabs(stackVel_) > kStCoast) {
+        stackVel_ *= std::exp(-kStFriction * t);
+        stackPos_ += stackVel_ * t;
+        return true;
+    }
+    if (stackGoal_ < 0) {
+        float goal = std::round(stackPos_ + stackVel_ / kStFriction);
+        if (int(goal) == stackFrom_ && std::fabs(stackVel_) > 0.01f)
+            goal += stackVel_ > 0 ? 1.f : -1.f;
+        stackGoal_ = std::clamp(goal, 0.f, last);
+        if ((stackGoal_ == 0 && stackVel_ < 0) || (stackGoal_ == last && stackVel_ > 0))
+            stackVel_ = std::clamp(stackVel_, -kStOverrun, kStOverrun);
+    }
+    stackGoal_ = std::min(stackGoal_, last);
+    const float k = kStSpring, d = 2 * std::sqrt(kStSpring);
+    const int steps = std::max(1, int(std::ceil(t / 0.004f)));
+    const float h = t / float(steps);
+    for (int i = 0; i < steps; ++i) {
+        stackVel_ += (k * (stackGoal_ - stackPos_) - d * stackVel_) * h;
+        stackPos_ += stackVel_ * h;
+    }
+    if (std::fabs(stackGoal_ - stackPos_) < 0.002f && std::fabs(stackVel_) < 0.02f) {
+        const int front = int(std::lround(stackGoal_));
+        stackPos_ = stackGoal_;
+        stackVel_ = 0;
+        stackMoving_ = false;
+        stackGoal_ = -1;
+        Log(L"card: 堆叠翻页停在第 %d 张（共 %zu）", front + 1, n);
+        return false;
+    }
+    return true;
+}
+
 void ToastHost::Relayout()
 {
     RECT work{};
@@ -1012,6 +1139,77 @@ void ToastHost::Relayout()
 
     const bool left = options_.corner == 0 || options_.corner == 3;
     const bool centerX = options_.corner == 4 || options_.corner == 5; // 中上/中下：水平居中
+
+    // 堆叠翻页：所有活卡共用一个锚点，按 stackPos 决定谁在最前、谁露边、谁抬升淡出。
+    // 「任意位置」+ 堆叠翻页共存：锚点改用拖定的 customX/customY，露边方向按锚点在上/下半屏定。
+    size_t liveCount = 0;
+    for (const auto& it : items_)
+        if (!it->dying)
+            ++liveCount;
+    const bool stacked = options_.stackPaging && liveCount >= 2;
+    if (stacked) {
+        size_t live = liveCount;
+            const bool stackCustom = options_.customPos && (options_.customX != 0 || options_.customY != 0);
+            const bool stackDown = stackCustom && options_.customY < (work.top + work.bottom) / 2;
+            const bool top = stackCustom ? !stackDown
+                                         : (options_.corner == 0 || options_.corner == 2 || options_.corner == 4);
+            const float peek = kStPeek * scale_, lift = kStLift * scale_;
+            const float last = float(live - 1);
+            stackPos_ = std::clamp(stackPos_, 0.f, last);
+            stackFront_ = int(std::lround(stackPos_));
+            // items_ 从最旧到最新；翻页下标 0 = 最新，所以 rank = live-1-活卡序号。
+            size_t rank = 0;
+            for (int i = int(items_.size()) - 1; i >= 0; --i) {
+                Item& item = *items_[i];
+                if (item.dying)
+                    continue;
+                const float rel = float(rank) - stackPos_;
+                const int cardW = item.cardW, cardH = item.cardH;
+                const float x = stackCustom ? float(options_.customX)
+                                            : float(centerX ? work.left + (work.right - work.left - cardW) / 2
+                                                            : (left ? work.left + margin : work.right - margin - cardW));
+                float dy = 0, a = 1, c = 1;
+                if (rel >= 0) {
+                    const float k = std::min(rel, 2.f);
+                    dy = (top ? 1.f : -1.f) * peek * k;
+                    a = std::clamp(3.f - rel, 0.f, 1.f);
+                    // 翻入卡文字：原来 ×1.6 太陡，翻页中途 rel≈0.5 时 c 只剩 0.36，
+                    // 和翻走卡（那时 c≈0）叠一起就是「文字闪一下全没了」。改成 ×1.0，
+                    // rel=0→c=1、rel=1→c=0 两端不变，中段更亮。
+                    const float v = std::clamp(1.f - rel, 0.f, 1.f);
+                    c = 1.f - (1.f - v) * (1.f - v); // EaseOut：只有最前卡画正文
+                } else {
+                    const float u = std::min(-rel, 1.f);
+                    dy = (top ? 1.f : -1.f) * (2.f * peek + lift) * u;
+                    a = (1.f - u) * (1.f - u);
+                    // 翻走卡文字：原来 ×2 让 rel=-0.5 时 c 直接归零，改成 ×1 慢一半淡出，
+                    // 与翻入卡错开，避免两张卡文字同时消失看着像闪。
+                    const float v = u;
+                    c = 1.f - (1.f - (1.f - v) * (1.f - v));
+                }
+                const float baseY = stackCustom ? float(options_.customY)
+                                                : float(top ? work.top + margin : work.bottom - margin - cardH);
+                const float goal = baseY + dy;
+                if (std::fabs(item.yTarget - goal) > 0.6f)
+                    item.blurTried = false;
+                item.x = x;
+                item.yTarget = goal;
+                item.alphaTarget = a;
+                item.contentTarget = c;
+                if (!item.placed) {
+                    item.y = item.yTarget + (top ? -12.f : 12.f) * scale_;
+                    item.placed = true;
+                }
+                ++rank;
+            }
+        } else {
+            stackPos_ = stackVel_ = 0;
+            stackGoal_ = -1;
+            stackMoving_ = false;
+            stackFront_ = 0;
+            stackLastPush_ = 0;
+        }
+
     // 自定义位置（custom_pos）：最新卡顶边贴用户拖测试卡设定的 customX/customY。
     // 锚点在工作区下半 → 从下往上弹入、旧卡往上叠；在上半 → 从上往下弹入、旧卡往下叠
     // （用户 2026-12-06 要求，弹入与堆叠方向一起翻）。
@@ -1020,8 +1218,9 @@ void ToastHost::Relayout()
     const bool customDown = custom && options_.customY < (work.top + work.bottom) / 2;
     const bool top = custom || options_.corner == 0 || options_.corner == 2 || options_.corner == 4;
     // 最新的卡片贴屏幕边（或自定义锚点），旧卡片依次向外叠；每张用自己的尺寸（Win11 / Mac 可同屏共存）。
+    // 堆叠模式下位置/透明度已在上面按 stackPos 算好，不能再走这里的普通逐张排列。
     int y = custom ? options_.customY : (top ? work.top + margin : work.bottom - margin);
-    for (int i = int(items_.size()) - 1; i >= 0; --i) {
+    for (int i = stacked ? -1 : int(items_.size()) - 1; i >= 0; --i) {
         Item& item = *items_[i];
         if (item.dying)
             continue;
@@ -1065,6 +1264,59 @@ void ToastHost::Tick()
         ApplyTheme();
     }
 
+    // 堆叠翻页：先推进物理，再按新 stackPos 重排位置/透明度；翻页期间不自动消失。
+    // 「任意位置」+ 堆叠翻页共存：自定义位置下也要推进弹簧物理。
+    if (options_.stackPaging) {
+        size_t live = 0;
+        for (const auto& it : items_)
+            if (!it->dying)
+                ++live;
+        if (live >= 2) {
+            if (StepStack(15.f))
+                Relayout();
+            // Z 序：最前卡在上。rank 0=最新；items_ 从旧到新，先反序取出活卡。
+            std::vector<Item*> byRank;
+            for (int i = int(items_.size()) - 1; i >= 0; --i)
+                if (!items_[i]->dying)
+                    byRank.push_back(items_[i].get());
+            std::vector<int> order;
+            for (size_t k = 0; k < byRank.size(); ++k)
+                order.push_back(int(k));
+            // Z 序基准：翻页期间锁定到目标卡，避免 stackPos_ 穿过半整数时
+            // stable_sort 前后关系翻转（表现为后续卡翻页时「跳动/闪层」）。
+            // 静止时用当前 stackPos_（即 stackGoal_ 落点），两者一致。
+            const float zFront = (stackGoal_ >= 0.f) ? stackGoal_ : stackPos_;
+            // 远的先插入（HWND_TOP），近的后插入 → 目标卡最终在最上。
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                return std::fabs(float(a) - zFront) > std::fabs(float(b) - zFront);
+            });
+            std::vector<HWND> wantZ;
+            wantZ.reserve(order.size());
+            for (int rank : order)
+                if (byRank[rank]->hwnd)
+                    wantZ.push_back(byRank[rank]->hwnd);
+            // 仅当顺序真正变化时重排。原来每帧无条件 SetWindowPos(HWND_TOP)
+            // 会把所有卡反复提到顶，导致 Z 序每帧抖动（后续卡位置看着在跳）。
+            if (wantZ != lastZOrder_) {
+                for (HWND h : wantZ)
+                    SetWindowPos(h, HWND_TOP, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                lastZOrder_ = wantZ;
+            }
+        }
+    }
+
+    // 堆叠翻页：所有卡叠在同一锚点，鼠标只能命中 Z 序最前那张，其余卡 hover 永远为 false。
+    // 只要整摞里有任一活卡被 hover，就暂停整摞倒计时，否则停在卡片上翻页时其余卡仍会逐张超时消失。
+    bool stackHover = false;
+    if (options_.stackPaging) {
+        for (const auto& it : items_)
+            if (!it->dying && it->hover) {
+                stackHover = true;
+                break;
+            }
+    }
+
     for (size_t i = 0; i < items_.size();) {
         Item& item = *items_[i];
         bool moved = false;
@@ -1085,6 +1337,14 @@ void ToastHost::Tick()
             item.alpha = item.alphaTarget;
             moved = true;
         }
+        const float dc = item.contentTarget - item.content;
+        if (std::fabs(dc) > 0.01f) {
+            item.content += dc * 0.25f;
+            moved = true;
+        } else if (item.content != item.contentTarget) {
+            item.content = item.contentTarget;
+            moved = true;
+        }
 
         if (item.dying && item.alpha <= 0.02f) {
             DestroyItem(item);
@@ -1099,8 +1359,8 @@ void ToastHost::Tick()
 
         // 「自定义位置」测试卡不自动消失：点击开关就弹出来，用户要慢慢拖/按方向键微调，
         // 超时会自动跑掉就没法定位了；关掉自定义模式后恢复普通超时。
-        const bool positioning = item.drag && options_.customPos;
-        if (!paused_ && !item.dying && !item.hover && !positioning) {
+        const bool positioning = item.demoHold || (item.drag && options_.customPos);
+        if (!paused_ && !item.dying && !item.hover && !stackHover && !positioning) {
             item.remainingMs -= 15;
             if (item.remainingMs <= 0)
                 Dismiss(item);
@@ -1164,10 +1424,10 @@ void ToastHost::Paint(Item& item)
             ? AdaptiveInkDark(desk_, deskX_, deskY_, deskW_, deskH_, int(std::lround(item.x)),
                               int(std::lround(item.y)), item.cardW, item.cardH, item.dark, options_.opacity)
             : !item.dark;
-    const D2D1_COLOR_F textColor =
+    D2D1_COLOR_F textColor =
         inkDark ? D2D1::ColorF(0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f, 1.0f)
                 : D2D1::ColorF(0xF4 / 255.0f, 0xF4 / 255.0f, 0xF4 / 255.0f, 1.0f);
-    const D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
+    D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
 
     // 图标
     const float iconSize = 20 * s;
@@ -1197,6 +1457,9 @@ void ToastHost::Paint(Item& item)
         rt->FillRoundedRectangle(D2D1::RoundedRect(iconRect, 4 * s, 4 * s), brush.Get());
     }
 
+    // 堆叠翻页：后面卡的正文淡出（只留玻璃边），最前卡 content≈1 正常显示。
+    textColor.a *= item.content;
+    subColor.a *= item.content;
     ComPtr<ID2D1SolidColorBrush> textBrush;
     rt->CreateSolidColorBrush(textColor, textBrush.GetAddressOf());
     ComPtr<ID2D1SolidColorBrush> subBrush;
@@ -1442,10 +1705,13 @@ void ToastHost::PaintMac(Item& item)
             ? AdaptiveInkDark(desk_, deskX_, deskY_, deskW_, deskH_, int(std::lround(item.x)),
                               int(std::lround(item.y)), item.cardW, item.cardH, item.dark, options_.opacity)
             : !item.dark;
-    const D2D1_COLOR_F textColor =
+    D2D1_COLOR_F textColor =
         inkDark ? D2D1::ColorF(0x1A / 255.0f, 0x1A / 255.0f, 0x1A / 255.0f, 1.0f)
                 : D2D1::ColorF(0xF4 / 255.0f, 0xF4 / 255.0f, 0xF4 / 255.0f, 1.0f);
-    const D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
+    D2D1_COLOR_F subColor = inkDark ? D2D1::ColorF(0, 0, 0, 0.58f) : D2D1::ColorF(1, 1, 1, 0.62f);
+    // 堆叠翻页：后面卡正文淡出，只留玻璃边。
+    textColor.a *= item.content;
+    subColor.a *= item.content;
     const float textLeft = iconRect.right + 14 * s;
     // 右上角要放时间 / 「不再提醒」，文字不许压到这一格下面。
     RECT rcClose{}, rcMute{}, rcAvatar{};
@@ -1464,6 +1730,7 @@ void ToastHost::PaintMac(Item& item)
                           DWRITE_TEXT_ALIGNMENT align, float centerY, float left, float width) {
         if (!fmt || !text || len == 0)
             return;
+        color.a *= item.content; // 堆叠翻页：后面卡的文字一起淡出
         ComPtr<IDWriteTextLayout> lay;
         p.dwrite->CreateTextLayout(text, len, fmt, width, 26 * s, lay.GetAddressOf());
         if (!lay)
@@ -1842,6 +2109,25 @@ LRESULT CALLBACK ToastHost::EngineProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     switch (msg) {
+    case WM_INPUT: {
+        UINT size = 0;
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 ||
+            size == 0)
+            return 0;
+        std::vector<BYTE> buf(size);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buf.data(), &size, sizeof(RAWINPUTHEADER)) != size)
+            return 0;
+        const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(buf.data());
+        if (raw->header.dwType != RIM_TYPEMOUSE || !(raw->data.mouse.usButtonFlags & RI_MOUSE_WHEEL))
+            return 0;
+        POINT pt{};
+        if (!GetCursorPos(&pt))
+            return 0;
+        HWND under = WindowFromPoint(pt);
+        if (host.IsCardWindow(under))
+            host.PushStack(short(raw->data.mouse.usButtonData));
+        return 0;
+    }
     case WM_TIMER:
         if (wParam == 1)
             host.Tick();
