@@ -123,7 +123,7 @@
 
 `%APPDATA%\WeChatNotify\`：config.ini（设置）、log.txt（日志）、avatars\（头像）、sources.txt（来源）。删掉整个文件夹即清空。
 
-## 名声感谢
+## 声明感谢
 
 - 参考了[atrium-desktop](https://github.com/wynter-yaxley/atrium-desktop)实现微信通知的方式 @wynter-yaxley  
   
