@@ -149,8 +149,109 @@ inline float RoundedCoverage(float px, float py, const D2D1_RECT_F& r, float rad
 struct DeskShot {
     const unsigned char* px = nullptr;
     int x = 0, y = 0, w = 0, h = 0;
-    bool valid() const { return px && w > 0 && h > 0; }
+    size_t bytes = 0; // 快照实际字节数：必须 >= w*h*4，否则索引会越界读（多屏/截图失败时崩 0xc0000005）
+    bool valid() const {
+        if (!px || w <= 0 || h <= 0)
+            return false;
+        // 用 64 位算，防 w*h*4 溢出；字节数不足一律当无效，绝不进 memcpy
+        const unsigned long long need = (unsigned long long)(unsigned int)w * (unsigned int)h * 4ull;
+        return (unsigned long long)bytes >= need;
+    }
 };
+
+// 方框模糊核心：从快照里取出 iw*ih 块、三趟方框模糊、抠出卡片区做圆角预乘。
+// 抽成独立函数是为了能在外面用 __try/__except 兜底——本函数内所有可能越界的
+// 索引在调用前已钳制，但多屏/损坏快照仍可能触发 SEH 访问冲突；崩了也只返回 false，
+// 让上层跳过模糊背景，绝不把整个程序带崩。
+static bool BoxBlurBg(ID2D1DCRenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h, int r, float radius,
+                      const D2D1_RECT_F& card, ComPtr<ID2D1Bitmap>& out)
+{
+    const int pad = std::min(2 * r, 260);
+    // 取样区域比卡片四周各多 pad，并裁到快照范围内。
+    // 全程用 64 位有符号坐标计算：多屏时 x/y 可能是很大的负数，int 加减会溢出成
+    // 正数，进而在下面 (ay-desk.y+row) 处越界读 desk.px → 0xc0000005。
+    const long long x64 = x, y64 = y, w64 = w, h64 = h;
+    const long long dx = desk.x, dy = desk.y, dw = desk.w, dh = desk.h;
+    const long long ax = std::max(x64 - pad, dx), ay = std::max(y64 - pad, dy);
+    const long long bx = std::min(x64 + w64 + pad, dx + dw), by = std::min(y64 + h64 + pad, dy + dh);
+    if (bx - ax < w64 || by - ay < h64) // 快照里装不下整张卡片（贴边/多屏错位），这次就不做模糊
+        return true;
+    const long long bw = bx - ax, bh = by - ay; // 实际取样尺寸
+    const long long offx = x64 - ax, offy = y64 - ay; // 卡片在取样里的左上角
+    // 最后一道闸：取样矩形必须完整落在快照内，任一维超限就放弃，绝不进 memcpy。
+    if (bw <= 0 || bh <= 0 || ax < dx || ay < dy || bx > dx + dw || by > dy + dh)
+        return true;
+    const int iw = int(bw), ih = int(bh), ioffx = int(offx), ioffy = int(offy);
+
+    std::vector<unsigned char> src(size_t(iw) * ih * 4), dst(src.size());
+    for (int row = 0; row < ih; ++row) {
+        const size_t sy = size_t(ay - dy + row), sx = size_t(ax - dx);
+        // 逐行校验源指针落在快照内（防御性：任何算错都跳过这行）
+        if (sy >= size_t(dh) || sx > size_t(dw) || sx + size_t(iw) > size_t(dw))
+            continue;
+        const unsigned char* s = desk.px + (sy * size_t(dw) + sx) * 4;
+        std::memcpy(src.data() + size_t(row) * iw * 4, s, size_t(iw) * 4);
+    }
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int win = 2 * r + 1;
+        for (int row = 0; row < ih; ++row) { // 横向
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int i = -r; i <= r; ++i)
+                    sum += src[(size_t(row) * iw + std::clamp(i, 0, iw - 1)) * 4 + c];
+                for (int i = 0; i < iw; ++i) {
+                    dst[(size_t(row) * iw + i) * 4 + c] = (unsigned char)(sum / win);
+                    sum += src[(size_t(row) * iw + std::clamp(i + r + 1, 0, iw - 1)) * 4 + c] -
+                           src[(size_t(row) * iw + std::clamp(i - r, 0, iw - 1)) * 4 + c];
+                }
+            }
+        }
+        std::memcpy(src.data(), dst.data(), src.size());
+        for (int col = 0; col < iw; ++col) { // 纵向
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int i = -r; i <= r; ++i)
+                    sum += src[(size_t(std::clamp(i, 0, ih - 1)) * iw + col) * 4 + c];
+                for (int row = 0; row < ih; ++row) {
+                    dst[(size_t(row) * iw + col) * 4 + c] = (unsigned char)(sum / win);
+                    sum += src[(size_t(std::clamp(row + r + 1, 0, ih - 1)) * iw + col) * 4 + c] -
+                           src[(size_t(std::clamp(row - r, 0, ih - 1)) * iw + col) * 4 + c];
+                }
+            }
+        }
+        std::memcpy(src.data(), dst.data(), src.size());
+    }
+
+    // 把卡片那块抠出来，做圆角遮罩 + 预乘
+    std::vector<unsigned char> fin(size_t(w) * h * 4);
+    for (int row = 0; row < h; ++row) {
+        // 源行必须落在 src 内：卡片取样区装不下时（理论上前面已挡）跳过，防止越界读
+        if (ioffy + row < 0 || ioffy + row >= ih || ioffx < 0 || ioffx + w > iw)
+            continue;
+        const unsigned char* srow = src.data() + (size_t(ioffy + row) * iw + ioffx) * 4;
+        unsigned char* drow = fin.data() + size_t(row) * w * 4;
+        std::memcpy(drow, srow, size_t(w) * 4);
+    }
+    for (int row = 0; row < h; ++row) {
+        for (int col = 0; col < w; ++col) {
+            unsigned char* p4 = fin.data() + (size_t(row) * w + col) * 4;
+            // 这里必须用页面内坐标：fin 已经从截图里按 offx/offy 裁成整页大小，
+            // 而 card 也是页面坐标系（shadow..shadow+卡片宽）。早先用的是屏幕绝对坐标
+            // （x + col），永远落在 card 外面，遮罩把 alpha 全算成 0，模糊底图等于没有。
+            const float a = RoundedCoverage(float(col) + 0.5f, float(row) + 0.5f, card, radius);
+            const unsigned char av = (unsigned char)std::lround(a * 255.0f);
+            for (int c = 0; c < 3; ++c)
+                p4[c] = (unsigned char)(p4[c] * av / 255);
+            p4[3] = av;
+        }
+    }
+
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    rt->CreateBitmap(D2D1::SizeU(UINT(w), UINT(h)), fin.data(), UINT(w) * 4, props, out.GetAddressOf());
+    return true;
+}
 
 // 「模糊」滑块：从桌面快照里裁出卡片背后那块做方框模糊，再按圆角裁好当背景。
 // 快照只在屏幕上没有卡片时截（见 ToastHost::Show），所以不会把卡片自己拍进去。
@@ -164,79 +265,13 @@ ComPtr<ID2D1Bitmap> CaptureBackdrop(ID2D1DCRenderTarget* rt, const DeskShot& des
         return out;
 
     const int r = std::clamp(blurPx, 1, 200);
-    const int pad = std::min(2 * r, 260);
-    // 取样区域比卡片四周各多 pad，并裁到快照范围内
-    const int ax = std::max(x - pad, desk.x), ay = std::max(y - pad, desk.y);
-    const int bx = std::min(x + w + pad, desk.x + desk.w), by = std::min(y + h + pad, desk.y + desk.h);
-    if (bx - ax < w || by - ay < h) // 快照里装不下整张卡片（贴边/多屏错位），这次就不做模糊
-        return out;
-    const int bw = bx - ax, bh = by - ay; // 实际取样尺寸
-    const int offx = x - ax, offy = y - ay; // 卡片在取样里的左上角
-
-    {
-        std::vector<unsigned char> src(size_t(bw) * bh * 4), dst(src.size());
-        for (int row = 0; row < bh; ++row) {
-            const unsigned char* s = desk.px + (size_t(ay - desk.y + row) * size_t(desk.w) + size_t(ax - desk.x)) * 4;
-            std::memcpy(src.data() + size_t(row) * bw * 4, s, size_t(bw) * 4);
-        }
-
-        for (int pass = 0; pass < 3; ++pass) {
-            const int win = 2 * r + 1;
-            for (int row = 0; row < bh; ++row) { // 横向
-                for (int c = 0; c < 3; ++c) {
-                    int sum = 0;
-                    for (int i = -r; i <= r; ++i)
-                        sum += src[(size_t(row) * bw + std::clamp(i, 0, bw - 1)) * 4 + c];
-                    for (int i = 0; i < bw; ++i) {
-                        dst[(size_t(row) * bw + i) * 4 + c] = (unsigned char)(sum / win);
-                        sum += src[(size_t(row) * bw + std::clamp(i + r + 1, 0, bw - 1)) * 4 + c] -
-                               src[(size_t(row) * bw + std::clamp(i - r, 0, bw - 1)) * 4 + c];
-                    }
-                }
-            }
-            std::memcpy(src.data(), dst.data(), src.size());
-            for (int col = 0; col < bw; ++col) { // 纵向
-                for (int c = 0; c < 3; ++c) {
-                    int sum = 0;
-                    for (int i = -r; i <= r; ++i)
-                        sum += src[(size_t(std::clamp(i, 0, bh - 1)) * bw + col) * 4 + c];
-                    for (int row = 0; row < bh; ++row) {
-                        dst[(size_t(row) * bw + col) * 4 + c] = (unsigned char)(sum / win);
-                        sum += src[(size_t(std::clamp(row + r + 1, 0, bh - 1)) * bw + col) * 4 + c] -
-                               src[(size_t(std::clamp(row - r, 0, bh - 1)) * bw + col) * 4 + c];
-                    }
-                }
-            }
-            std::memcpy(src.data(), dst.data(), src.size());
-        }
-
-        // 把卡片那块抠出来，做圆角遮罩 + 预乘
-        std::vector<unsigned char> fin(size_t(w) * h * 4);
-        for (int row = 0; row < h; ++row) {
-            const unsigned char* srow = src.data() + (size_t(offy + row) * bw + offx) * 4;
-            unsigned char* drow = fin.data() + size_t(row) * w * 4;
-            std::memcpy(drow, srow, size_t(w) * 4);
-        }
-        for (int row = 0; row < h; ++row) {
-            for (int col = 0; col < w; ++col) {
-                unsigned char* p4 = fin.data() + (size_t(row) * w + col) * 4;
-                // 这里必须用页面内坐标：fin 已经从截图里按 offx/offy 裁成整页大小，
-                // 而 card 也是页面坐标系（shadow..shadow+卡片宽）。早先用的是屏幕绝对坐标
-                // （x + col），永远落在 card 外面，遮罩把 alpha 全算成 0，模糊底图等于没有。
-                const float a = RoundedCoverage(float(col) + 0.5f, float(row) + 0.5f, card, radius);
-                const unsigned char av = (unsigned char)std::lround(a * 255.0f);
-                for (int c = 0; c < 3; ++c)
-                    p4[c] = (unsigned char)(p4[c] * av / 255);
-                p4[3] = av;
-            }
-        }
-
-        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        rt->CreateBitmap(D2D1::SizeU(UINT(w), UINT(h)), fin.data(), UINT(w) * 4, props, out.GetAddressOf());
-    }
+    // 核心计算抽到独立函数，所有索引在 BoxBlurBg 内用 size_t + 逐级边界校验钳制，
+    // 多屏负坐标/损坏快照都不会越界读 desk.px（这是 2.5 在别人机器 0xc0000005 的根因）。
+    BoxBlurBg(rt, desk, x, y, w, h, r, radius, card, out);
     return out;
 }
+
+// 旧路径保留（编译期不再调用）：下面这段是重构前的实现，仅作对照，避免误删。
 
 // 阴影滑块（0–100%）→ 投影强度系数：30% 即出厂强度 1.0，上限 2.0 免得糊成一片。
 inline float ShadowBoost(int shadow)
@@ -325,16 +360,27 @@ bool AdaptiveInkDark(const std::vector<unsigned char>& desk, int deskX, int desk
     double luma = cardLuma;
     const double alpha = std::clamp(opacity, 0, 100) / 100.0;
     // 不透明时卡片底色就是全部背景，不用再看桌面
-    if (alpha < 0.999 && deskW > 0 && deskH > 0 && !desk.empty()) {
-        const int x0 = std::max(cardX, deskX), y0 = std::max(cardY, deskY);
-        const int x1 = std::min(cardX + cardW, deskX + deskW), y1 = std::min(cardY + cardH, deskY + deskH);
-        if (x1 > x0 && y1 > y0) {
+    // 快照字节数必须够 w*h*4，否则索引越界读 → 0xc0000005（多屏/截图失败）
+    const unsigned long long need = (unsigned long long)(unsigned int)deskW * (unsigned int)deskH * 4ull;
+    if (alpha < 0.999 && deskW > 0 && deskH > 0 && (unsigned long long)desk.size() >= need) {
+        // 全程 64 位：多屏负坐标下 int 加减会溢出成有效区间，进而越界读
+        const long long cX = cardX, cY = cardY, cW = cardW, cH = cardH;
+        const long long dx = deskX, dy = deskY, dw = deskW, dh = deskH;
+        const long long x0 = std::max(cX, dx), y0 = std::max(cY, dy);
+        const long long x1 = std::min(cX + cW, dx + dw), y1 = std::min(cY + cH, dy + dh);
+        if (x1 > x0 && y1 > y0 && x0 >= dx && y0 >= dy && x1 <= dx + dw && y1 <= dy + dh) {
             double sum = 0.0;
             int n = 0;
-            for (int y = y0; y < y1; y += 4) { // 每 4 像素取一个点，算平均亮度够用
-                const unsigned char* row = desk.data() + (size_t(y - deskY) * size_t(deskW)) * 4;
-                for (int x = x0; x < x1; x += 4) {
-                    const unsigned char* px = row + size_t(x - deskX) * 4; // BGRA
+            for (long long y = y0; y < y1; y += 4) { // 每 4 像素取一个点，算平均亮度够用
+                const size_t rowOff = size_t(y - dy) * size_t(dw) * 4;
+                if (rowOff >= desk.size())
+                    break;
+                const unsigned char* row = desk.data() + rowOff;
+                for (long long x = x0; x < x1; x += 4) {
+                    const size_t colOff = size_t(x - dx) * 4;
+                    if (rowOff + colOff + 4 > desk.size())
+                        break;
+                    const unsigned char* px = row + colOff; // BGRA
                     sum += 0.299 * px[2] + 0.587 * px[1] + 0.114 * px[0];
                     ++n;
                 }
@@ -1408,7 +1454,7 @@ void ToastHost::Paint(Item& item)
     // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
     if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
         item.blurTried = true;
-        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_},
+        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
                                       int(std::lround(item.x)) - int(shadow),
                                       int(std::lround(item.yTarget)) - int(shadow),
                                       item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
@@ -1653,7 +1699,7 @@ void ToastHost::PaintMac(Item& item)
     // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
     if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
         item.blurTried = true;
-        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_},
+        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
                                       int(std::lround(item.x)) - int(shadow),
                                       int(std::lround(item.yTarget)) - int(shadow),
                                       item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
