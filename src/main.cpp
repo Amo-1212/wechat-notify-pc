@@ -45,10 +45,11 @@ constexpr wchar_t kRunValue[] = L"WeChatNotify";
 // 一旦列表可读，就完全交给原来的读取线程，避免重复弹卡。
 constexpr DWORD kFlashCardGapMs = 5000; // 闪烁连续发，5 秒内只出一张卡
 
-// 关于页「检查更新」：后台线程把结果 PostMessage 回 UI 线程（WM_APP+4 检查 / +5 下载），
+// 关于页「检查更新」：后台线程把结果 PostMessage 回 UI 线程（WM_APP+4 检查 / +5 下载 / +6 进度），
 // 堆对象由 UI 分支 unique_ptr 接管；检查/下载都不阻塞面板。
 constexpr UINT kUpdateCheckedMsg = WM_APP + 4;
 constexpr UINT kUpdateDownloadedMsg = WM_APP + 5;
+constexpr UINT kUpdateProgressMsg = WM_APP + 6; // wParam = 百分比 0~100
 struct UpdateResult {
     wcn::ReleaseInfo info;  // 检查阶段用
     std::wstring path;      // 下载阶段用
@@ -2376,11 +2377,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                                 delete job;
                                 return;
                             }
+                            wcn::SetUpdateStatus(L"正在下载 " + job->info.version + L"…", true);
+                            wcn::SetUpdateProgress(0); // 显式置 0 显示空槽，慢速下载也能立刻看到进度条
                             std::thread([engine, job] {
                                 const std::wstring dir = wcn::UpdateDir();
                                 // 下载到更新目录用固定名，避免版本升级后残留多个 exe；目标文件名始终不变。
                                 const std::wstring dest = dir + L"\\WeChatNotify.exe";
-                                job->ok = wcn::DownloadAsset(job->info.url, dest, job->info.digest, job->error);
+                                int lastPct = -1;
+                                auto onProgress = [engine, &lastPct](unsigned long long done, unsigned long long total) {
+                                    // total=0（服务器没给 Content-Length）时不显示百分比，避免 0/0。
+                                    const int pct = total ? int(done * 100 / total) : 0;
+                                    if (pct != lastPct) {
+                                        lastPct = pct;
+                                        PostMessageW(engine, kUpdateProgressMsg, WPARAM(pct), 0);
+                                    }
+                                };
+                                job->ok = wcn::DownloadAsset(job->info.url, dest, job->info.digest, job->error, onProgress);
+                                wcn::SetUpdateProgress(-1); // 结束隐藏进度条
+                                if (job->ok)
+                                    wcn::SetUpdateStatus(L"已下载 " + job->info.version + L"…", true);
                                 job->path = job->ok ? dest : std::wstring();
                                 if (!PostMessageW(engine, kUpdateDownloadedMsg, 0, reinterpret_cast<LPARAM>(job)))
                                     delete job;
@@ -2388,6 +2403,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                         });
                 }
             }
+            continue;
+        }
+        // 下载进度：转发到关于页进度条（百分比在线程侧已做去重）。
+        if (msg.hwnd == host.Engine() && msg.message == kUpdateProgressMsg) {
+            wcn::SetUpdateProgress(int(msg.wParam));
             continue;
         }
         // 下载完成：提示后拉起新 exe 的 --apply-update，自己退出。
