@@ -71,6 +71,9 @@ public:
     // 来源列表里每条实例的「显示通知」勾选（来源页行内勾选框）。勾掉 = 该实例只识别不弹卡。
     // 键 = (pid, 进程名)：pid 精确匹配优先，进程名兜底（同名多来源任一勾选即通知）；名单外一律通知。
     void SetSourceNotify(std::vector<std::tuple<unsigned long, std::wstring, bool>> notify);
+    // 抽取「累计收到的新消息数」（含随后被名单/勿扰/静音屏蔽、不通知的）。取出后清零。
+    // 主线程在打开/刷新仪表盘及退出时取一次并入 stats，避免逐条 IO。
+    unsigned long long TakeReceived();
     // 最近一次读到的会话列表（还没读到过就是空的）。
     std::vector<ChatItem> Snapshot() const;
     // 滚动微信会话列表，把全部会话名读一遍（不受窗口高度限制）。最多 maxRows 个。
@@ -110,6 +113,7 @@ private:
     std::atomic<bool> wakePending_{false};
     std::atomic<ULONGLONG> panelFetchUntil_{0}; // 面板取数临时唤醒的到期时刻（GetTickCount64）
     std::atomic<bool> scanning_{false}; // 设置面板正在滚动全量扫描：Run 让路
+    std::atomic<unsigned long long> received_{0}; // 累计收到新消息（过滤前计数，含被屏蔽的）
     HANDLE wake_ = nullptr;
     void* thread_ = nullptr;
 
