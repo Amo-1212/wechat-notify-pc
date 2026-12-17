@@ -1,9 +1,13 @@
 // GitHub Releases 检查更新：WinHTTP 拉取 latest，下载 asset 并校验 SHA256。
 #pragma once
 
+#include <functional>
 #include <string>
 
 namespace wcn {
+
+// 下载进度回调：(已下载字节, 总字节)。total=0 表示服务器未给 Content-Length。
+using ProgressFn = std::function<void(unsigned long long done, unsigned long long total)>;
 
 struct ReleaseInfo {
     bool ok = false;
@@ -18,7 +22,7 @@ ReleaseInfo FetchLatestRelease();
 
 // 后台线程调用：下载 asset 到 dest，按 digest 校验 SHA256（digest 为空则跳过校验）。
 bool DownloadAsset(const std::wstring& url, const std::wstring& dest, const std::wstring& digest,
-                   std::wstring& error);
+                   std::wstring& error, ProgressFn onProgress = nullptr);
 
 // 版本比较：a > b 返回正数，相等返回 0。"v2.4" 与 "2.4.1" 都能解析。
 int CompareVersion(const std::wstring& a, const std::wstring& b);
