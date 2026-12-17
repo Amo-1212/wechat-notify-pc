@@ -4,6 +4,7 @@
 #include "log.h"
 #include "resource.h"
 #include "settings.h"
+#include "stats.h"
 #include "toast.h"
 #include "traymenu.h"
 #include "uia_reader.h"
@@ -11,6 +12,7 @@
 #include "update.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <hstring.h>
@@ -34,7 +36,8 @@ namespace {
 constexpr UINT kTrayMessage = wcn::kTrayCallback;
 constexpr UINT kMenuPause = 1, kMenuSettings = 2, kMenuExit = 4, kMenuTest = 5, kMenuAbout = 6,
                kMenuConfig = 7, kMenuDiag = 8, kMenuProcs = 9, kMenuA11yPatch = 10, kMenuPrinciple = 11,
-               kMenuDonate = 12, kMenuStackPaging = 13, kMenuStackDemo = 14;
+               kMenuDonate = 12, kMenuStackPaging = 13, kMenuStackDemo = 14,
+               kMenuDailyStats = 15;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"WeChatNotify";
 
@@ -1553,6 +1556,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wcn::ToastRegisterProtocol(ExePath());
 
     bool paused = false;
+    // v2.6 仪表盘统计：累计/今日处理消息、送达成功率（落盘 stats.ini）
+    wcn::StatsData stats = wcn::LoadStats();
     Tray tray;
     tray.hwnd = host.Engine();
     tray.Add(wcn::FindWeChatExe(), L"微信通知 · 已启动");
@@ -1626,7 +1631,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         return nullptr;
     };
 
-    auto Deliver = [&](const wcn::Notice& n, bool force = false) {
+    auto Deliver = [&](const wcn::Notice& n, bool force = false, bool count = false) {
+        // count=true 表示真实消息：勿扰拦截算失败，实际弹出算成功。预览/提示卡不传。
         wcn::Notice m = n;
         // 「来源」：命中则卡片标题加 [标题] 前缀、头像换成自定义图片。
         if (const wcn::SourceEntry* src = matchSource(n)) {
@@ -1658,6 +1664,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         // 只在 @我时会提醒开着时生效，否则识别不出 @我，等于没开。
         const bool atMeBreak = m.rose && m.atMe && cfg.atMeBreakDnd && cfg.notifyAtMe;
         if (!force && !atMeBreak && DndBlocked(cfg, &why)) {
+            if (count)
+                wcn::RecordDelivery(stats, false);
             static ULONGLONG lastDndLog = 0;
             const ULONGLONG now = GetTickCount64();
             if (now - lastDndLog >= 10000) {
@@ -1694,8 +1702,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             std::wstring appName = (cfg.sourceTitlePos == 2 && !m.sourceTitle.empty()) ? m.sourceTitle : std::wstring();
             if (!wcn::ToastShow(toastTitle, m.summary, cfg.timeout, avatarPath, appName))
                 host.Show(m); // toast 发不出去就退回卡片，别把消息丢了
+            if (count)
+                wcn::RecordDelivery(stats, true);
         } else {
             host.Show(m);
+            if (count)
+                wcn::RecordDelivery(stats, true);
         }
     };
 
@@ -1913,6 +1925,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }).detach();
     });
 
+    // v2.6 仪表盘：双击托盘打开。四项真实计数（成功率已按用户要求去掉）：
+    //   总消息 = UIA 检测到的所有新消息（含被名单/勿扰/静音屏蔽、不通知的）；总处理消息 = 成功弹窗；今日两项同理。
+    //   收到数由读取线程原子累加，这里（打开/刷新仪表盘时）抽取并入 stats 落盘；running = !paused。
+    auto dashboardState = [&]() -> wcn::DashboardState {
+        if (reader)
+            wcn::SyncReceived(stats, reader->TakeReceived());
+        wcn::DashboardState d;
+        d.running = !paused;
+        d.totalMsgs = stats.attempts;      // 总消息（含被屏蔽不通知的）
+        d.total = stats.delivered;         // 总处理消息（成功弹窗）
+        d.todayMsgs = stats.todayAttempts; // 今日总消息
+        d.today = stats.today;             // 今日处理消息
+        return d;
+    };
+    wcn::SetDashboardProvider([dashboardState] { return dashboardState(); });
+    // 动作在 openSettings 定义之后注册（下面 SetDashboardAction）。
+
     auto openSettings = [&] {
         wcn::AppSettings current;
         current.render = cfg.render;
@@ -2107,6 +2136,72 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             });
     };
 
+    // 仪表盘动作：0 启动通知 1 停止通知 2 启动微信 3 设置
+    auto setPaused = [&](bool value) {
+        paused = value;
+        host.SetPaused(paused);
+        if (reader)
+            reader->SetPostCards(!paused);
+        const wchar_t* tip = paused ? L"微信通知 · 已暂停" : L"微信通知 · 正在监听";
+        tray.SetTip(tip);
+        wcn::Log(L"notify: %s（仪表盘）", paused ? L"停止通知" : L"启动通知");
+        wcn::RefreshDashboard();
+    };
+    wcn::SetDashboardAction([&](int id) {
+        if (id == 0) {
+            // 启动通知：先确认会话列表是否读到。读不到就弹「请修复读不到会话」。
+            const bool hasRows = reader && !reader->Snapshot().empty();
+            if (!hasRows) {
+                wcn::ShowDashboardConfirm(L"请修复读不到会话",
+                    {L"当前没有读取到微信会话列表，通知可能无法弹出。", L"请点「修复」打开无障碍补丁面板。"},
+                    L"修复", L"取消", [&](bool yes) {
+                        if (yes)
+                            ShowA11yPanel(GetModuleHandleW(nullptr));
+                    });
+                return;
+            }
+            setPaused(false);
+        } else if (id == 1) {
+            setPaused(true);
+        } else if (id == 2) {
+            // 启动微信三级兜底：运行中进程 → 注册表安装目录 → 文件选择框。
+            std::wstring exe = wcn::FindWeChatExe();
+            if (exe.empty()) {
+                wchar_t dir[MAX_PATH]{};
+                DWORD cb = sizeof dir;
+                if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Tencent\\Weixin", L"InstallPath",
+                                 RRF_RT_REG_SZ, nullptr, dir, &cb) == ERROR_SUCCESS && dir[0]) {
+                    for (const wchar_t* name : {L"Weixin.exe", L"WeChat.exe"}) {
+                        const std::wstring cand = std::wstring(dir) + L"\\" + name;
+                        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            exe = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (exe.empty()) {
+                wchar_t file[MAX_PATH * 2]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof ofn;
+                ofn.hwndOwner = tray.hwnd;
+                ofn.lpstrFilter = L"微信主程序\0Weixin.exe;WeChat.exe\0所有程序\0*.exe\0";
+                ofn.lpstrFile = file;
+                ofn.nMaxFile = MAX_PATH * 2;
+                ofn.lpstrTitle = L"请选择微信主程序（weixin.exe）";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+                if (GetOpenFileNameW(&ofn))
+                    exe = file;
+            }
+            if (!exe.empty())
+                ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else
+                wcn::Log(L"wechat: 仪表盘启动微信取消或未找到主程序");
+        } else if (id == 3) {
+            openSettings();
+        }
+    });
+
     // Flash 兜底自测：绕过"UIA 空树"条件，直接预览一张通用卡片。
     if (std::ranges::find(args, L"--flash-test") != args.end()) {
         wcn::Notice n;
@@ -2121,6 +2216,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (std::ranges::find(args, L"--settings") != args.end() || std::ranges::find(args, L"--advanced") != args.end() ||
         std::ranges::find(args, L"--avatars") != args.end() || std::ranges::find(args, L"--sources") != args.end())
         openSettings();
+    // 启动时默认打开仪表盘（"微信消息通知"页面）。
+    // 带其它面板自检参数、或演示模式时不打扰；--dashboard 可强制打开。
+    const bool noPanelArg =
+        std::ranges::find(args, L"--settings") == args.end() &&
+        std::ranges::find(args, L"--advanced") == args.end() &&
+        std::ranges::find(args, L"--avatars") == args.end() &&
+        std::ranges::find(args, L"--sources") == args.end() &&
+        std::ranges::find(args, L"--about") == args.end() &&
+        std::ranges::find(args, L"--donate") == args.end() &&
+        std::ranges::find(args, L"--principle") == args.end() &&
+        std::ranges::find(args, L"--a11y") == args.end() &&
+        std::ranges::find(args, L"--daily") == args.end();
+    if ((!demo && !demoStack && noPanelArg) ||
+        std::ranges::find(args, L"--dashboard") != args.end())
+        wcn::OpenDashboard(tray.hwnd);
     if (std::ranges::find(args, L"--about") != args.end())
         wcn::OpenAbout(tray.hwnd);
     if (std::ranges::find(args, L"--donate") != args.end())
@@ -2129,6 +2239,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         wcn::OpenPrinciple(tray.hwnd);
     if (std::ranges::find(args, L"--a11y") != args.end())
         ShowA11yPanel(instance);
+    // 自检：每日消息统计面板（独立窗口）
+    if (std::ranges::find(args, L"--daily") != args.end())
+        wcn::OpenDailyStats(tray.hwnd);
+    // 自检用：强制弹出「没有检测到会话」确认框（与仪表盘点「启动通知」读不到会话时同一段）。
+    if (std::ranges::find(args, L"--test-no-session") != args.end()) {
+        wcn::OpenDashboard(tray.hwnd);
+        wcn::ShowDashboardConfirm(L"请修复读不到会话",
+            {L"当前没有读取到微信会话列表，通知可能无法弹出。", L"请点「修复」打开无障碍补丁面板。"},
+            L"修复", L"取消", [](bool) {});
+    }
 
     int unreadTotal = 0;
     bool readyShown = false;
@@ -2146,16 +2266,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     constexpr UINT_PTR kSourceSweepTimer = 0x5F1B;
     int sourceSweepMisses = 0;
     SetTimer(host.Engine(), kSourceSweepTimer, 30000, nullptr);
-
-    // 启动即提醒：不依赖微信检测、不依赖 ready_card 开关，程序一打开就弹这一张引导卡。
-    // 演示模式下跳过，避免干扰堆叠演示；force=true 让勿扰/全屏时也照常提示。
-    if (!demo) {
-        wcn::Notice tip;
-        tip.chat = L"微信通知";
-        tip.summary = L"已启动，右键点击托盘上图标进行设置。";
-        tip.exe = wcn::FindWeChatExe();
-        Deliver(tip, true);
-    }
 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         // 微信全退后清理默认来源条目（30 秒一轮）
@@ -2313,7 +2423,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (msg.hwnd == host.Engine() && msg.message == WM_APP + 1) {
             std::unique_ptr<wcn::Notice> n(reinterpret_cast<wcn::Notice*>(msg.lParam));
             if (n)
-                Deliver(*n);
+                Deliver(*n, false, true); // 真实微信消息计入仪表盘统计
             continue;
         }
         // Windows 通知被点击 → 切回微信
@@ -2325,7 +2435,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             wcn::Log(L"tray: 回调 %04X", LOWORD(msg.lParam));
             switch (LOWORD(msg.lParam)) {
             case WM_LBUTTONDBLCLK:
-                openSettings();
+                wcn::OpenDashboard(tray.hwnd);
                 break;
             case WM_RBUTTONUP:
             case WM_CONTEXTMENU: {
@@ -2339,6 +2449,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 const std::vector<wcn::TrayMenuItem> items = {
                     {L"暂停通知", kMenuPause, paused, false},
                     {L"预览一条通知", kMenuTest, false, false},
+                    {L"消息统计", kMenuDailyStats, false, false},
                     {L"", 0, false, true},
                     {L"打开配置/日志目录", kMenuConfig, false, false},
                     {L"生成诊断报告…", kMenuDiag, false, false},
@@ -2364,6 +2475,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     tray.SetTip(paused ? L"微信通知 · 已暂停" : L"微信通知 · 正在监听");
                 } else if (cmd == kMenuTest) {
                     previewNotice();
+                } else if (cmd == kMenuDailyStats) {
+                    wcn::OpenDailyStats(tray.hwnd);
                 } else if (cmd == kMenuSettings) {
                     openSettings();
                 } else if (cmd == kMenuPrinciple) {
@@ -2415,6 +2528,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     wcn::CloseAllPanels();
+    // 退出前把读取线程尚未抽取的「收到消息」并入统计并落盘（必须在 reader 销毁前取）。
+    if (reader)
+        wcn::SyncReceived(stats, reader->TakeReceived());
     if (reader)
         reader.reset();
     if (shellHooked)
