@@ -202,6 +202,27 @@ void SetUpdateStatus(const std::wstring& text, bool ok);
 void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
                        const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb);
 
+// 仪表盘：状态 + 统计 + 控制按钮（托盘双击打开）。
+struct DashboardState {
+    bool running = false;          // 通知是否在监听（false = 已停止）
+    unsigned long long totalMsgs = 0;  // 总消息（尝试投递，含被勿扰拦截）
+    unsigned long long total = 0;      // 总处理消息（成功弹窗）
+    unsigned long long todayMsgs = 0;  // 今日总消息（今日尝试投递）
+    unsigned long long today = 0;      // 今日处理消息（今日成功弹窗）
+};
+using DashboardProvider = std::function<DashboardState()>;
+void SetDashboardProvider(DashboardProvider provider);
+// 动作回调：id 0=启动通知 1=停止通知 2=启动微信 3=打开设置
+using DashboardAction = std::function<void(int id)>;
+void SetDashboardAction(DashboardAction action);
+void OpenDashboard(HWND owner);
+void RefreshDashboard();
+// 每日消息统计面板（独立窗口：4 视图按钮切换 柱状/趋势/热力/指标卡）。
+void OpenDailyStats(HWND owner);
+// 仪表盘内自绘确认框（复用关于页确认弹窗风格）。面板未开时自动打开。
+void ShowDashboardConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
+                          const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb);
+
 // 打开关于卡片。
 void OpenAbout(HWND owner);
 void OpenDonate(HWND owner);
