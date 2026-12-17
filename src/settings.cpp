@@ -5,6 +5,7 @@
 
 #include "log.h"
 #include "resource.h"
+#include "stats.h"
 #include "uia_reader.h"
 #include "wechat_parse.h"
 
@@ -58,7 +59,9 @@ constexpr DWORD kDwmCorner = 33;
 constexpr DWORD kDwmDark = 20;
 
 constexpr int kSettings = 0, kAbout = 1, kAdvanced = 2, kMuted = 3, kWatched = 4, kProcs = 5, kPrinciple = 6,
-              kAvatars = 7, kPrivacy = 8, kSources = 9, kDonate = 10, kContent = 11; // kContent = 名单页「会话中的内容」
+              kAvatars = 7, kPrivacy = 8, kSources = 9, kDonate = 10, kContent = 11,
+              kDashboard = 12,  // 仪表盘（托盘双击打开）
+              kDailyStats = 13; // 每日消息统计（4 视图切换）
 
 // 左侧竖排 Tab 的顺序与图形（v2.7：新增「隐私」放最后——通知显示内容从样式页搬到这里）
 // 下标 = Tab 位置，TabIndexOf() 反查当前页在第几格
@@ -186,7 +189,36 @@ enum Hit {
     kPopupFlat,
     kPopupStack,
     kGitHubLink, // 关于页版本号下方项目主页超链接（放在枚举末尾，避开区间型枚举撞车）
+    // v2.6 仪表盘：状态卡 + 控制中心（通知分段 + 启动微信/打开设置）。放末尾避开所有区间型枚举。
+    kDashStart,      // 「启动通知」（分段格 1）
+    kDashStop,       // 「停止通知」（分段格 2）
+    kDashLaunch,     // 「启动微信」
+    kDashSettings,   // 「打开设置」
+    kDashStats,      // 「消息统计」（状态卡右上角，打开每日统计）
+    // 每日统计面板：3 个视图按钮 + 7 个时间范围按钮 + 日历浮层。放末尾避开区间型枚举。
+    kDailyView0,                              // 3 个：柱状图 / 趋势图 / 热力图
+    kDailyRange = kDailyView0 + 3,            // 7 个：实时/7天/30天/日/周/月/自定义
+    kCalPrevYear = kDailyRange + 7,           // 日历浮层： « 上一年 / ‹ 上月 / 42 格 / 下一年 » / 下月
+    kCalPrev,
+    kCalDay0,
+    kCalNext = kCalDay0 + 42,
+    kCalNextYear,
+    kCalMon0,                                 // 月选择：12 个月份格
+    kCalOk = kCalMon0 + 12,                   // 仅自定义保留：确定 / 取消
+    kCalCancel,
+    // 热力图（按月）：收到/通知 指标分段 + ‹ › 切换月份。放末尾避开区间型枚举。
+    kHeatRecv,
+    kHeatNotify,
+    kHeatPrevMon,
+    kHeatThisMon,   // 「月」：回到当前月
+    kHeatNextMon,
+    // 热力图月份选择浮层：悬停「年月」按钮弹出。放末尾避开区间型枚举。
+    kHeatMonPrevYear,
+    kHeatMonNextYear,
+    kHeatMon0,                  // 12 个月格
+    kHeatMonLast = kHeatMon0 + 11,
 };
+
 
 // 滑块上下限：
 //   0 圆角（卡片 60 / 胶囊 34） 1 透明 0–100% 2 模糊 0–50 3 阴影 0–100%
@@ -391,7 +423,16 @@ bool InRect(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x <=
 // 鼠标悬停多久弹出这一项的说明（毫秒）。
 constexpr UINT_PTR kHelpTimer = 4; // 1 = 光标闪烁，2 = 名单刷新，3 = 刷新快读，4 = 说明浮层（不能和 3 撞，否则说明不弹）
 constexpr UINT_PTR kModalFocusTimer = 5; // 双击弹微信后延迟把光标还给标题输入框（微信抢前台会吞掉立即设置的焦点）
+constexpr UINT_PTR kCalHoverTimer = 6; // 每日统计：悬停「周/月」按钮延迟弹日历（点击优先，故用定时器区分）
+constexpr UINT_PTR kCalAutoCloseTimer = 7; // 悬停弹出的浮层：鼠标移开后延迟自动关闭
+constexpr UINT_PTR kHeatMonHoverTimer = 8;     // 热力图：悬停「年月」按钮延迟弹月份选择浮层
+constexpr UINT_PTR kHeatMonAutoCloseTimer = 9; // 热力图月份浮层：鼠标移开后延迟自动关闭
 constexpr UINT kHelpDelayMs = 1000;
+constexpr UINT kCalHoverMs = 450;  // 悬停多久弹日历浮层
+constexpr UINT kCalAutoCloseMs = 1000; // 鼠标移开浮层后多久自动关闭（1 秒）
+// 每日统计第二行 5 个按钮 → 内部 dailyRange_ 编码（0实时/1近7天/2近30天/3日/4周/5月/6自定义）
+constexpr int kRangeBtnR[5] = {1, 2, 4, 5, 6};   // 7天 / 30天 / 周 / 月 / 自定义
+const wchar_t* const kRangeBtnLabel[5] = {L"7天", L"30天", L"周", L"月", L"自定义"};
 
 // 每项一句话说明：说清「开了会怎样、关了会怎样」，别写术语。
 // 行的宽度按 12px 字号算：正文可用宽 248px，单行最多 20 个汉字，超了会被窗口右边切掉。
@@ -885,7 +926,7 @@ struct Panel {
     ComPtr<IDWriteFactory> dwrite;
     ComPtr<IWICImagingFactory> wic;
     ComPtr<ID2D1HwndRenderTarget> rt;
-    ComPtr<IDWriteTextFormat> fTitle, fBody, fSmall, fNum, fRadio;
+    ComPtr<IDWriteTextFormat> fTitle, fBody, fSmall, fNum, fRadio, fStatNum;
 
     // 应用图标（复用 exe 里的 IDI_APPICON），按渲染目标缓存
     ComPtr<ID2D1Bitmap> icon;
@@ -936,6 +977,44 @@ struct Panel {
 
     // 「会话头像」页：说明卡 + 会话列表（每行左边 22px 小头像）+ 底部三个按钮
     D2D1_RECT_F rAvatarNote{}, rAvatarOpen{}, rAvatarAll{}, rAvatarClear{};
+    // v2.6 仪表盘：状态卡 + 控制中心（四个按钮）
+    D2D1_RECT_F rDashStatus{}, rDashCtrl{}, rDashStart{}, rDashStop{}, rDashLaunch{}, rDashSettings{}, rDashStats{};
+    // 每日统计面板：3 视图按钮 + 7 时间范围按钮 + 图表绘制区 + 日历浮层
+    D2D1_RECT_F rDailyView[3]{}, rDailyRange[7]{}, rDailyChart{};
+    // 热力图（按月）第二行：收到/通知 分段 + 上一月/下一月
+    D2D1_RECT_F rHeatSeg[2]{}, rHeatPrev{}, rHeatThisMon{}, rHeatNext{};
+    // 热力图月份选择浮层（悬停「年月」按钮弹出）
+    bool heatMonOpen_ = false;
+    bool heatMonAutoClose_ = false;
+    int heatMonYear_ = 0;
+    int heatMonHover_ = 0; // 悬停「年月」按钮待弹标记（点击优先）
+    D2D1_RECT_F rHeatMonCard{}, rHeatMonPrevYear{}, rHeatMonNextYear{}, rHeatMonCell[12]{};
+    // 图表 hover 数据提示：Paint 时缓存每个数据点的命中矩形 + 数值，OnMouseMove 命中后绘制 tooltip
+    struct ChartHot {
+        D2D1_RECT_F r{};
+        std::wstring day;
+        unsigned long long recv = 0, done = 0;
+    };
+    std::vector<ChartHot> chartHot_;
+    int chartHotSel_ = -1; // 当前 hover 的数据点，-1 = 无
+    float chartMouseX_ = 0, chartMouseY_ = 0; // 鼠标 DIP 位置（tooltip 跟随浮动）
+    int dailyView_ = 0;   // 0 柱状 1 趋势 2 热力
+    int heatMetric_ = 0;  // 热力图指标：0 收到 1 通知
+    int heatYear_ = 0, heatMon_ = 0; // 热力图当前显示月份（0 表示尚未初始化）
+    int dailyRange_ = 1;  // 默认近7天（实时/日按钮已删）；0实时 1近7天 2近30天 4周 5月 6自定义
+    // 图表数据区间（由范围按钮/日历选择计算，闭区间 YYYY-MM-DD）
+    std::wstring dailyFrom_, dailyTo_;
+    bool dailyCustomRange_ = false; // 是否处于自定义区间（决定实时标签）
+    int calHoverMode_ = 0;          // 悬停「周(4)/月(5)」按钮待弹的日历模式；0=无。点击优先，定时器到点才弹
+    bool calAutoClose_ = false;     // 浮层是否由悬停弹出（需鼠标移开后 3 秒自动关闭）；点击弹出的自定义浮层不自动关
+    // 日历浮层
+    bool calOpen_ = false;
+    int calMode_ = 3;              // 3 日 / 4 周 / 5 月 / 6 自定义（对应 dailyRange_）
+    int calYear_ = 0, calMon_ = 0; // 浮层当前显示的年月
+    std::wstring calFrom_, calTo_; // 浮层里已选的起止（日模式两点相同）
+    int calDrag_ = 0;              // 自定义框选：0 未开始 1 已选起点待终点
+    D2D1_RECT_F rCalCard{}, rCalPrevYear{}, rCalPrev{}, rCalNext{}, rCalNextYear{}, rCalOk{}, rCalCancel{}, rCalDay[42]{};
+    D2D1_RECT_F rCalMonCell[12]{}; // 月选择：3 列 × 4 行月份宫格
     D2D1_RECT_F rConfirmCard{}, rConfirmYes{}, rConfirmNo{}; // 确认弹窗（面板内模态，关于页同款风格）
     int confirmWhat_ = 0;      // 0=无 1=清空头像确认 2=一键抓取确认 3=更新确认
     int confirmGrabCount_ = 0; // 抓取确认弹窗里显示的待抓会话数
@@ -1093,6 +1172,13 @@ struct Panel {
     void CommitField();
     void DragScrollTo(float thumbTop); // 滚动条拖动：把滑块顶放到指定 y，反推 muteScroll
 
+    // 每日统计：日历浮层日期格 → 日期字符串；空表示非本月有效日
+    std::wstring CalCellDate(int idx) const;
+    std::wstring CalCellDateAny(int idx, bool& inMonth) const; // 含上下月补位日期；inMonth=是否本月
+    void CalOpenForMode(int mode, bool fromHover = false); // 打开日历浮层（mode 4周/5月/6自定义），fromHover=悬停弹出需自动关
+    void CalApply();                 // 把浮层所选区间写回 dailyFrom_/dailyTo_
+    void SetDailyRange(int r);       // 范围按钮 0..6 的统一处理（含重置数据区间）
+
     void OnPaint();
     void OnMouseMove(int px, int py);
     void OnDown(int px, int py);
@@ -1106,8 +1192,11 @@ struct Panel {
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
 };
 
-std::unique_ptr<Panel> g_settings, g_about, g_procs, g_principle, g_donate;
+std::unique_ptr<Panel> g_settings, g_about, g_procs, g_principle, g_donate, g_dashboard, g_dailyStats;
 UpdateCheck g_updateCheck;
+DashboardProvider g_dashboardProvider;
+DashboardAction g_dashboardAction;
+
 
 // 每页的尺寸（DIP）
 void PanelSize(int m, int& w, int& h)
@@ -1119,7 +1208,7 @@ void PanelSize(int m, int& w, int& h)
         m == kSettings || m == kAdvanced || m == kMuted || m == kWatched || m == kContent || m == kAvatars ||
         m == kPrivacy || m == kSources;
     // 「实现原理」纯阅读页与打赏页原本就 480；其余设置页统一加到 480。
-    w = (tabbed || m == kAbout || m == kPrinciple || m == kDonate) ? 480 : 310;
+    w = (tabbed || m == kAbout || m == kPrinciple || m == kDonate || m == kDashboard || m == kDailyStats) ? 480 : 310;
     // 「关注的会话」页比「不显示的会话」页高 56：多一张「只显示关注的会话」开关卡
     // 设置页第 3 栏是「消息显示时间 / 同屏张数 / 卡片位置」（128 + 12）；对应从更多设置选项页移除
     // 「悬停时不消失通知」从设置页挪到更多设置选项页：设置页 -36（640→604），更多页 +32（482→514）
@@ -1142,6 +1231,8 @@ void PanelSize(int m, int& w, int& h)
     case kSources: h = 580; break;   // 识别按钮 + 实例列表 + 标题/选图/删除
     case kDonate: h = 392; break;    // 说明页同款版式：卡片 + 文案 + 分隔线 + 二维码
     case kAbout: h = 312; break;     // 关于：版本号下方加项目主页链接（+24），三按钮同行 + 按钮上方两行状态
+    case kDashboard: h = 378; break; // 仪表盘：状态卡（约 156）+ 控制卡片（通知分段 + 两按钮，标题已删）
+    case kDailyStats: h = 452; break; // 每日统计：视图切换 + 数据/范围切换 + 图表区
     default: h = 288; break;
     }
 }
@@ -1160,6 +1251,8 @@ void TitleOf(int m, const wchar_t*& title)
     case kPrivacy: title = L"通知"; break;
     case kSources: title = L"来源"; break;
     case kDonate: title = L"打赏"; break;
+    case kDashboard: title = L"微信消息通知"; break;
+    case kDailyStats: title = L"消息统计"; break;
     default: title = L"关于"; break;
     }
 }
@@ -1206,6 +1299,7 @@ bool Panel::Create(int m, HWND own, const AppSettings& settings, SettingsChanged
     fmt(fBody, 14, DWRITE_FONT_WEIGHT_NORMAL);
     fmt(fSmall, 12, DWRITE_FONT_WEIGHT_NORMAL);
     fmt(fNum, 15, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    fmt(fStatNum, 26, DWRITE_FONT_WEIGHT_SEMI_BOLD); // 仪表盘统计大数字（只此一处用，不改 fNum 以免影响其它页）
     fmt(fRadio, 13, DWRITE_FONT_WEIGHT_NORMAL);
 
     WNDCLASSEXW wc{};
@@ -1448,6 +1542,116 @@ void Panel::Layout()
 
     if (mode == kDonate) // 纯展示页：头版 + 文案 + 二维码，没有任何控件
         return;
+
+    if (mode == kDailyStats) {
+        // 顶部一行：3 个视图按钮（柱状 / 趋势 / 热力）——参考图分段风格：整块灰底 + 选中白格
+        const float top = 68, vh = 38;
+        const float vw = cardW / 3;
+        for (int i = 0; i < 3; ++i)
+            rDailyView[i] = D2D1::RectF(cardX + i * vw, top, cardX + (i + 1) * vw, top + vh);
+        // 第二行：柱状/趋势 → 5 个时间范围按钮；热力 → 4 个按钮（收到/通知 分段 + ‹ › 切月）
+        // 内部编码 dailyRange_ 仍是 0实时 1近7天 2近30天 3日 4周 5月 6自定义，按钮只映射其中 5 个
+        const float row2 = top + vh + 10, rh = 32;
+        const float rgap = 4;
+        const float rw = (cardW - rgap * 4) / 5;
+        for (int i = 0; i < 5; ++i)
+            rDailyRange[i] = D2D1::RectF(cardX + i * (rw + rgap), row2, cardX + i * (rw + rgap) + rw, row2 + rh);
+        // 热力图第二行：左半为 收到/通知 分段（参考图风格），右半为 < / 月 / >
+        {
+            const float segW = cardW * 0.50f, segGap = 0; // 分段两格紧挨，共用灰底
+            const float sw = (segW - segGap) / 2;
+            rHeatSeg[0] = D2D1::RectF(cardX, row2, cardX + sw, row2 + rh);
+            rHeatSeg[1] = D2D1::RectF(cardX + sw + segGap, row2, cardX + segW, row2 + rh);
+            // 右侧三个按钮：<  /  月（回到当前月）  /  >
+            const float arrowW = 28, monW = 92, navGap = 6; // 「月」按钮直接显示当前年月
+            const float totalNav = arrowW * 2 + monW + navGap * 2;
+            const float nx = cardX + cardW - totalNav;
+            rHeatPrev     = D2D1::RectF(nx, row2, nx + arrowW, row2 + rh);
+            rHeatThisMon  = D2D1::RectF(nx + arrowW + navGap, row2, nx + arrowW + navGap + monW, row2 + rh);
+            rHeatNext     = D2D1::RectF(nx + arrowW + navGap + monW + navGap, row2, nx + totalNav, row2 + rh);
+        }
+        // 热力图月份选择浮层：贴在第二行下方的一张小卡（3 列 × 4 行月宫格 + 年份翻页）
+        {
+            const float CW = 232, CH = 232;
+            const float monCenter = (rHeatThisMon.left + rHeatThisMon.right) / 2;
+            const float L = std::max<float>(cardX, std::min<float>(monCenter - CW / 2, cardX + cardW - CW));
+            const float T = rHeatThisMon.bottom + 4;
+            rHeatMonCard = D2D1::RectF(L, T, L + CW, T + CH);
+            const float hy = T + 6, hhh = 26;
+            rHeatMonPrevYear = D2D1::RectF(L + 10, hy, L + 40, hy + hhh);
+            rHeatMonNextYear = D2D1::RectF(L + CW - 40, hy, L + CW - 10, hy + hhh);
+            const float gLeft = L + 16, gWidth = CW - 32;
+            const float gTop = T + 46, cw = gWidth / 3, ch = 44;
+            for (int i = 0; i < 12; ++i) {
+                const int col = i % 3, row = i / 3;
+                rHeatMonCell[i] = D2D1::RectF(gLeft + col * cw + 2, gTop + row * ch + 2,
+                                              gLeft + (col + 1) * cw - 2, gTop + (row + 1) * ch - 2);
+            }
+        }
+        // 图表区（一张大卡）
+        rDailyChart = D2D1::RectF(cardX, row2 + rh + 10, cardX + cardW, float(H - 16));
+        // 日历浮层：紧贴时间按钮下方的一张小卡（参考图样式）
+        {
+            const float L = cardX, T = rDailyRange[0].bottom + 4;
+            const float CW = cardW;
+            const bool monthGrid = calMode_ == 5;
+            // 周日历下边框与月日历一致（286）；自定义需容纳底部取消/确定保持 300
+            const float CH = (monthGrid || calMode_ == 4) ? 286.0f : 300.0f;
+            rCalCard = D2D1::RectF(L, T, L + CW, T + CH);
+            // 标题行：« 上一年  ‹ 上月   年 月   » 下一年  › 下月
+            const float hy = T + 6, hh = 26;
+            rCalPrevYear = D2D1::RectF(L + 8,  hy, L + 34, hy + hh);
+            rCalPrev     = D2D1::RectF(L + 42, hy, L + 64, hy + hh);
+            rCalNext     = D2D1::RectF(L + CW - 64, hy, L + CW - 42, hy + hh);
+            rCalNextYear = D2D1::RectF(L + CW - 34, hy, L + CW - 8,  hy + hh);
+            const float gLeft = L + 12, gWidth = CW - 24;
+            if (monthGrid) {
+                // 月份宫格 3 列 × 4 行
+                const float gTop = T + 52, cw = gWidth / 3, ch = 48;
+                for (int i = 0; i < 12; ++i) {
+                    const int col = i % 3, row = i / 3;
+                    rCalMonCell[i] = D2D1::RectF(gLeft + col * cw + 2, gTop + row * ch + 3,
+                                                gLeft + (col + 1) * cw - 2, gTop + (row + 1) * ch - 3);
+                }
+            } else {
+                // 日历格子：7 列 × 6 行，星期行在格子上方
+                const float gTop = T + 52;
+                const float cw = gWidth / 7, ch = 36;
+                for (int i = 0; i < 42; ++i) {
+                    const int col = i % 7, row = i / 7;
+                    rCalDay[i] = D2D1::RectF(gLeft + col * cw + 2, gTop + row * ch + 2,
+                                             gLeft + (col + 1) * cw - 2, gTop + (row + 1) * ch - 2);
+                }
+            }
+            // 自定义底部：取消 / 确定（日/周/月点选即生效，无按钮）
+            const float by = rCalCard.bottom - 40;
+            rCalCancel = D2D1::RectF(L + CW / 2 - 84, by, L + CW / 2 - 6, by + 30);
+            rCalOk     = D2D1::RectF(L + CW / 2 + 6,  by, L + CW / 2 + 84, by + 30);
+        }
+        return;
+    }
+
+    if (mode == kDashboard) {
+        // 状态卡（上）+ 控制中心（下：通知分段 + 启动微信/打开设置 一行两格）
+        const float top = 68;
+        rDashStatus = D2D1::RectF(cardX, top, cardX + cardW, top + 156);
+        // 状态卡右上角「消息统计」按钮（与「运行中」同一行，放最右边）
+        rDashStats = D2D1::RectF(rDashStatus.right - 16 - 92, rDashStatus.top + 14,
+                                 rDashStatus.right - 16, rDashStatus.top + 14 + 32);
+        const float ctlTop = rDashStatus.bottom + 12;
+        // 标题已删：卡片高度收紧到贴合两行按钮（上16 + 42 + 10 + 42 + 下16）
+        rDashCtrl = D2D1::RectF(cardX, ctlTop, cardX + cardW, ctlTop + 126);
+        // 第一行：启动通知 / 停止通知 分段（同「平铺展开 / 堆叠翻页」样式）
+        const float bx = rDashCtrl.left + 16, bw = (cardW - 32 - 8) / 2, bh = 42;
+        float by = rDashCtrl.top + 16; // 「控制中心」标题已删，按钮上移填补原标题空间
+        rDashStart = D2D1::RectF(bx, by, bx + bw, by + bh);
+        rDashStop = D2D1::RectF(bx + bw + 8, by, bx + bw + 8 + bw, by + bh);
+        // 第二行：启动微信 | 打开设置
+        by += bh + 10;
+        rDashLaunch = D2D1::RectF(bx, by, bx + bw, by + bh);
+        rDashSettings = D2D1::RectF(bx + bw + 8, by, bx + bw + 8 + bw, by + bh);
+        return;
+    }
 
     if (mode == kMuted || mode == kWatched || mode == kContent) {
         // v2.3：顶部两段互换（左 = 超关注，进来默认停这里）；
@@ -2598,6 +2802,58 @@ int Panel::HitTest(float x, float y) const
             return kConfirmNo;
         return kNone;
     }
+    if (mode == kDailyStats) {
+        // 热力图月份浮层打开时是模态：只响应 12 月格 / 翻年
+        if (heatMonOpen_) {
+            if (InRect(rHeatMonPrevYear, x, y)) return kHeatMonPrevYear;
+            if (InRect(rHeatMonNextYear, x, y)) return kHeatMonNextYear;
+            for (int i = 0; i < 12; ++i)
+                if (InRect(rHeatMonCell[i], x, y)) return kHeatMon0 + i;
+            return kNone;
+        }
+        // 日历浮层打开时是模态：只响应浮层内的日期格 / 翻月 / 确定 / 取消
+        if (calOpen_) {
+            if (InRect(rCalPrevYear, x, y)) return kCalPrevYear;
+            if (InRect(rCalPrev, x, y)) return kCalPrev;
+            if (InRect(rCalNextYear, x, y)) return kCalNextYear;
+            if (InRect(rCalNext, x, y)) return kCalNext;
+            if (calMode_ == 5) {
+                for (int i = 0; i < 12; ++i)
+                    if (InRect(rCalMonCell[i], x, y)) return kCalMon0 + i;
+            } else {
+                for (int i = 0; i < 42; ++i)
+                    if (InRect(rCalDay[i], x, y)) return kCalDay0 + i;
+            }
+            if (calMode_ == 6) {
+                if (InRect(rCalOk, x, y)) return kCalOk;
+                if (InRect(rCalCancel, x, y)) return kCalCancel;
+            }
+            return kNone;
+        }
+        if (InRect(rClose, x, y)) return kClose;
+        for (int i = 0; i < 3; ++i)
+            if (InRect(rDailyView[i], x, y)) return kDailyView0 + i;
+        if (dailyView_ == 2) { // 热力图：收到/通知 分段 + 上一月/下一月
+            for (int i = 0; i < 2; ++i)
+                if (InRect(rHeatSeg[i], x, y)) return kHeatRecv + i;
+            if (InRect(rHeatPrev, x, y)) return kHeatPrevMon;
+            if (InRect(rHeatThisMon, x, y)) return kHeatThisMon;
+            if (InRect(rHeatNext, x, y)) return kHeatNextMon;
+        } else {
+            for (int i = 0; i < 5; ++i)
+                if (InRect(rDailyRange[i], x, y)) return kDailyRange + i;
+        }
+        return kNone;
+    }
+    if (mode == kDashboard) {
+        if (InRect(rClose, x, y)) return kClose;
+        if (InRect(rDashStats, x, y)) return kDashStats;
+        if (InRect(rDashSettings, x, y)) return kDashSettings;
+        if (InRect(rDashStart, x, y)) return kDashStart;
+        if (InRect(rDashStop, x, y)) return kDashStop;
+        if (InRect(rDashLaunch, x, y)) return kDashLaunch;
+        return kNone;
+    }
     if (InRect(rClose, x, y))
         return kClose;
     // v2.0 顶部 Tab：任何 tab 页都先判它（宽度满格，会和内容区分开）
@@ -2976,6 +3232,32 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
             return rSourceProcBox;
     }
     switch (hit) {
+    case kDashSettings: return rDashSettings;
+    case kDashStats: return rDashStats;
+    case kDashStart: return rDashStart;
+    case kDashStop: return rDashStop;
+    case kDashLaunch: return rDashLaunch;
+    case kDailyRange: return rDailyRange[0];
+    case kDailyRange + 1: return rDailyRange[1];
+    case kDailyRange + 2: return rDailyRange[2];
+    case kDailyRange + 3: return rDailyRange[3];
+    case kDailyRange + 4: return rDailyRange[4];
+    case kDailyRange + 5: return rDailyRange[5];
+    case kDailyRange + 6: return rDailyRange[6];
+    case kDailyView0: return rDailyView[0];
+    case kDailyView0 + 1: return rDailyView[1];
+    case kDailyView0 + 2: return rDailyView[2];
+    case kHeatRecv: return rHeatSeg[0];
+    case kHeatNotify: return rHeatSeg[1];
+    case kHeatPrevMon: return rHeatPrev;
+    case kHeatThisMon: return rHeatThisMon;
+    case kHeatNextMon: return rHeatNext;
+    case kHeatMonPrevYear: return rHeatMonPrevYear;
+    case kHeatMonNextYear: return rHeatMonNextYear;
+    case kCalPrev: return rCalPrev;
+    case kCalNext: return rCalNext;
+    case kCalOk: return rCalOk;
+    case kCalCancel: return rCalCancel;
     case kClose: return rClose;
     case kRowCard:
     case kRowToast:
@@ -3318,7 +3600,505 @@ void Panel::Paint()
         rt->DrawLine(D2D1::Point2F(cx + 5, cy - 5), D2D1::Point2F(cx - 5, cy + 5), x.Get(), 1.4f);
     }
 
-    if (mode == kAbout) {
+    if (mode == kDashboard) {
+        // 状态卡：绿色/红色圆点 + 运行中/已停止 + 三项统计（英文状态徽标已按用户要求删除）
+        DashboardState ds;
+        if (g_dashboardProvider)
+            ds = g_dashboardProvider();
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rDashStatus, 10, 10), card.Get());
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rDashStatus, 10, 10), border.Get(), 1.0f);
+        {
+            const float dotX = rDashStatus.left + 22, dotY = rDashStatus.top + 32;
+            ComPtr<ID2D1SolidColorBrush> dot;
+            rt->CreateSolidColorBrush(ds.running ? D2D1::ColorF(0.20f, 0.72f, 0.42f) : D2D1::ColorF(0.88f, 0.32f, 0.30f),
+                                      dot.GetAddressOf());
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 5, 5), dot.Get());
+            Text(ds.running ? L"运行中" : L"已停止", rDashStatus.left + 36, rDashStatus.top + 18, 180, 28, fTitle.Get(),
+                 text.Get());
+            // 右上角「消息统计」按钮
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rDashStats, 8, 8),
+                                     hover == kDashStats ? hoverBrush.Get() : ctrlBg.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rDashStats, 8, 8), border.Get(), 1.0f);
+            Text(L"消息统计", rDashStats.left, rDashStats.top, rDashStats.right - rDashStats.left,
+                 rDashStats.bottom - rDashStats.top, fBody.Get(),
+                 hover == kDashStats ? text.Get() : sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        // 四项统计：横向四等分（总消息/总通知消息 | 今日总消息/今日通知消息）
+        {
+            const float colW = (rDashStatus.right - rDashStatus.left - 32) / 4;
+            const wchar_t* labels[4] = {L"总消息", L"总通知消息", L"今日总消息", L"今日通知消息"};
+            std::wstring vals[4] = {std::to_wstring(ds.totalMsgs), std::to_wstring(ds.total),
+                                    std::to_wstring(ds.todayMsgs), std::to_wstring(ds.today)};
+            for (int i = 0; i < 4; ++i) {
+                const float x = rDashStatus.left + 16 + colW * i;
+                Text(vals[i], x, rDashStatus.top + 70, colW - 4, 40, fStatNum.Get(), text.Get(),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(labels[i], x, rDashStatus.top + 112, colW - 4, 20, fSmall.Get(), sub.Get(),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+
+        // 控制卡片（「控制中心」标题已按用户要求删除，按钮上移占位）
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rDashCtrl, 10, 10), card.Get());
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rDashCtrl, 10, 10), border.Get(), 1.0f);
+        // 通知开关：同「平铺展开 / 堆叠翻页」的分段样式，底色一整块，当前态高亮 + 绿字
+        {
+            const D2D1_RECT_F all = D2D1::RectF(rDashStart.left, rDashStart.top, rDashStop.right, rDashStop.bottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(all, 8, 8), ctrlBg.Get());
+            const wchar_t* labels[2] = {L"启动通知", L"停止通知"};
+            const D2D1_RECT_F* cells[2] = {&rDashStart, &rDashStop};
+            const int hits[2] = {kDashStart, kDashStop};
+            for (int i = 0; i < 2; ++i) {
+                const bool on = i ? !ds.running : ds.running;
+                if (on) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(*cells[i], 8, 8), ctrlSel.Get());
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(*cells[i], 8, 8), border.Get(), 1.0f);
+                }
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(on ? p.accent : (hover == hits[i] ? p.text : p.sub), fg.GetAddressOf());
+                Text(labels[i], cells[i]->left, cells[i]->top, cells[i]->right - cells[i]->left,
+                     cells[i]->bottom - cells[i]->top, fBody.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        auto dashBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, bool primary, bool hot) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), primary ? ctrlSel.Get() : (hot ? hoverBrush.Get() : card.Get()));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 8, 8), border.Get(), 1.0f);
+            Text(label, r.left, r.top, r.right - r.left, r.bottom - r.top, fBody.Get(),
+                 primary ? text.Get() : (hot ? text.Get() : sub.Get()), DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        dashBtn(rDashLaunch, L"启动微信", false, hover == kDashLaunch);
+        dashBtn(rDashSettings, L"打开设置", false, hover == kDashSettings);
+    } else if (mode == kDailyStats) {
+        // ===== 每日消息统计：分段视图按钮 + 图表 =====
+        // 顶部 3 个视图按钮：参考图分段风格——整块灰底，选中格白底+绿字，未选中灰底灰字
+        {
+            const D2D1_RECT_F segAll = D2D1::RectF(rDailyView[0].left, rDailyView[0].top,
+                                                   rDailyView[2].right, rDailyView[2].bottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(segAll, 9, 9), ctrlBg.Get());
+            const wchar_t* viewLabels[3] = {L"柱状图", L"趋势图", L"热力图"};
+            for (int i = 0; i < 3; ++i) {
+                const bool on = i == dailyView_;
+                if (on) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(rDailyView[i], 8, 8), ctrlSel.Get());
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(rDailyView[i], 8, 8), border.Get(), 1.0f);
+                }
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(on ? p.accent : (hover == kDailyView0 + i ? p.text : p.sub), fg.GetAddressOf());
+                Text(viewLabels[i], rDailyView[i].left, rDailyView[i].top, rDailyView[i].right - rDailyView[i].left,
+                     rDailyView[i].bottom - rDailyView[i].top, fBody.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        // 第二行：热力图 → 收到/通知 分段（参考图风格）+ ‹ › 切月；柱状/趋势 → 5 个时间范围按钮
+        if (dailyView_ == 2) {
+            // 初始化热力图当前月为今天
+            if (heatYear_ == 0 || heatMon_ == 0) {
+                const std::wstring today = wcn::TodayString();
+                heatYear_ = _wtoi(today.substr(0, 4).c_str());
+                heatMon_ = _wtoi(today.substr(5, 2).c_str());
+            }
+            const D2D1_RECT_F metricAll = D2D1::RectF(rHeatSeg[0].left, rHeatSeg[0].top,
+                                                      rHeatSeg[1].right, rHeatSeg[1].bottom);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(metricAll, 8, 8), ctrlBg.Get());
+            const wchar_t* metricLabels[2] = {L"收到", L"通知"};
+            const int metricHits[2] = {kHeatRecv, kHeatNotify};
+            for (int i = 0; i < 2; ++i) {
+                const bool on = i == heatMetric_;
+                if (on) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(rHeatSeg[i], 7, 7), ctrlSel.Get());
+                    rt->DrawRoundedRectangle(D2D1::RoundedRect(rHeatSeg[i], 7, 7), border.Get(), 1.0f);
+                }
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(on ? p.accent : (hover == metricHits[i] ? p.text : p.sub), fg.GetAddressOf());
+                Text(metricLabels[i], rHeatSeg[i].left, rHeatSeg[i].top, rHeatSeg[i].right - rHeatSeg[i].left,
+                     rHeatSeg[i].bottom - rHeatSeg[i].top, fBody.Get(), fg.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            auto navBtn = [&](const D2D1_RECT_F& r, int hit, const wchar_t* label, IDWriteTextFormat* fmt = nullptr) {
+                const bool hot = hover == hit;
+                rt->FillRoundedRectangle(D2D1::RoundedRect(r, 7, 7), hot ? hoverBrush.Get() : ctrlBg.Get());
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(hot ? p.accent : p.sub, fg.GetAddressOf());
+                Text(label, r.left, r.top, r.right - r.left, r.bottom - r.top, fmt ? fmt : fBody.Get(), fg.Get(),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            };
+            navBtn(rHeatPrev, kHeatPrevMon, L"<");
+            wchar_t monLabel[32]; swprintf_s(monLabel, L"%02d年%02d月", heatYear_ % 100, heatMon_);
+            navBtn(rHeatThisMon, kHeatThisMon, monLabel, fSmall.Get());
+            navBtn(rHeatNext, kHeatNextMon, L">");
+        } else {
+            // 5 个时间范围按钮（实时/日已删）：保持独立胶囊样式
+            for (int i = 0; i < 5; ++i) {
+                const bool on = kRangeBtnR[i] == dailyRange_;
+                if (on) rt->FillRoundedRectangle(D2D1::RoundedRect(rDailyRange[i], 7, 7), ctrlSel.Get());
+                else if (hover == kDailyRange + i) rt->FillRoundedRectangle(D2D1::RoundedRect(rDailyRange[i], 7, 7), hoverBrush.Get());
+                else rt->FillRoundedRectangle(D2D1::RoundedRect(rDailyRange[i], 7, 7), ctrlBg.Get());
+                Text(kRangeBtnLabel[i], rDailyRange[i].left, rDailyRange[i].top, rDailyRange[i].right - rDailyRange[i].left,
+                     rDailyRange[i].bottom - rDailyRange[i].top, fSmall.Get(), on ? accent.Get() : sub.Get(),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+
+        // 数据区间（未初始化时按当前 dailyRange_ 推算；默认近 7 天，不再是实时/单日）
+        if (dailyFrom_.empty() || dailyTo_.empty()) {
+            const std::wstring today = wcn::TodayString();
+            if (dailyRange_ == 1) { dailyFrom_ = wcn::DateAdd(today, -6); dailyTo_ = today; }
+            else if (dailyRange_ == 2) { dailyFrom_ = wcn::DateAdd(today, -29); dailyTo_ = today; }
+            else { dailyFrom_ = dailyTo_ = today; }
+        }
+        const std::vector<wcn::DailyPoint> pts = wcn::RangePoints(dailyFrom_, dailyTo_);
+        chartHot_.clear(); // 每次 Paint 重建 hover 命中缓存
+        // 热力图按月取数：当前显示月份的每一天（含无数据的空白天）
+        std::vector<wcn::DailyPoint> heatPts;
+        if (dailyView_ == 2) {
+            wchar_t mb[32];
+            swprintf_s(mb, L"%04d-%02d-01", heatYear_, heatMon_);
+            const std::wstring mfirst = mb;
+            heatPts = wcn::RangePoints(mfirst, wcn::MonthEnd(mfirst));
+        }
+
+        // 图表卡
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rDailyChart, 10, 10), card.Get());
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(rDailyChart, 10, 10), border.Get(), 1.0f);
+
+        // 双数据配色：收到=绿色(accent)，处理=蓝色
+        ComPtr<ID2D1SolidColorBrush> legendRecv, legendDone;
+        rt->CreateSolidColorBrush(p.accent, legendRecv.GetAddressOf());
+        rt->CreateSolidColorBrush(D2D1::ColorF(0x2F/255.0f, 0x80/255.0f, 0xED/255.0f), legendDone.GetAddressOf());
+
+        // 图例（收到 / 通知）：显示筛选时间内的合计数（柱状/趋势=区间合计，热力图=所选月份合计）
+        {
+            unsigned long long lastR = 0, lastD = 0;
+            if (dailyView_ == 2) {
+                for (const auto& d : heatPts) { lastR += d.received; lastD += d.delivered; }
+            } else {
+                for (const auto& d : pts) { lastR += d.received; lastD += d.delivered; }
+            }
+            const float lx = rDailyChart.left + 16, ly = rDailyChart.top + 12;
+            if (dailyView_ != 2) { // 热力图不显示图例（用户 2026-12-16 要求删掉红框内容）
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lx, ly + 5, lx + 12, ly + 15), 3, 3), legendRecv.Get());
+                Text(L"收到 " + std::to_wstring(lastR), lx + 18, ly, 92, 22, fBody.Get(), sub.Get());
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lx + 120, ly + 5, lx + 132, ly + 15), 3, 3), legendDone.Get());
+                Text(L"通知 " + std::to_wstring(lastD), lx + 138, ly, 92, 22, fBody.Get(), sub.Get());
+            }
+            // 区间说明（右上角）：热力图的月份已显示在「月」按钮里，这里不再重复
+            if (dailyView_ != 2) {
+                std::wstring rangeText;
+                if (dailyRange_ <= 2) {
+                    const wchar_t* quick[3] = {L"实时", L"近 7 天", L"近 30 天"};
+                    rangeText = quick[dailyRange_];
+                } else if (dailyFrom_ == dailyTo_)
+                    rangeText = wcn::DateAdd(dailyFrom_, 0).substr(5);
+                else
+                    rangeText = dailyFrom_.substr(5) + L" ~ " + dailyTo_.substr(5);
+                Text(rangeText, rDailyChart.left + 232, ly, rDailyChart.right - rDailyChart.left - 248, 22,
+                     fSmall.Get(), sub.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+        }
+
+        unsigned long long mx = 1;
+        for (auto& d : pts) { mx = std::max(mx, d.received); mx = std::max(mx, d.delivered); }
+        const int n = int(pts.size());
+
+        if (dailyView_ == 2) {
+            // ===== 热力图：按月日历网格；收到/通知 切换指标；颜色越深表示该日越多 =====
+            unsigned long long hmx = 1;
+            for (const auto& d : heatPts)
+                hmx = std::max(hmx, heatMetric_ ? d.delivered : d.received);
+            // 本月 1 号是星期几（周一起）
+            SYSTEMTIME st{};
+            st.wYear = WORD(heatYear_); st.wMonth = WORD(heatMon_); st.wDay = 1;
+            FILETIME ft{}; SystemTimeToFileTime(&st, &ft);
+            SYSTEMTIME d1{}; FileTimeToSystemTime(&ft, &d1);
+            const int dow = d1.wDayOfWeek;                  // 0=周日
+            const int lead = (dow == 0) ? 6 : (dow - 1);    // 月初前面的空格
+            wchar_t mb[32]; swprintf_s(mb, L"%04d-%02d-01", heatYear_, heatMon_);
+            const int dim = _wtoi(wcn::MonthEnd(mb).substr(8, 2).c_str());
+            const int rows = (lead + dim + 6) / 7; // 按当月实际需要：4/5/6 行
+            const int cols = 7;
+            const float gap = 4;
+            // 格子尺寸固定按最多 6 行计算：切月时大小不跳变，网格整体垂直居中
+            const float availW = rDailyChart.right - rDailyChart.left - 24;
+            const float availH = rDailyChart.bottom - rDailyChart.top - 24;
+            const int cellRows = 6;
+            const float cell = std::min<float>((availW - gap * (cols - 1)) / cols,
+                                                (availH - gap * (cellRows - 1)) / cellRows);
+            const float ch = cell;
+            const float gridW = cols * cell + (cols - 1) * gap;
+            const float gridH = rows * ch + (rows - 1) * gap;
+            const float gx = rDailyChart.left + (rDailyChart.right - rDailyChart.left - gridW) / 2;
+            const float gy = rDailyChart.top + (rDailyChart.bottom - rDailyChart.top - gridH) / 2;
+            // 逐格：按当月行数，非本月日期灰色，本月按指标深浅着色 + 日期数字
+            const D2D1_COLOR_F metricCol = heatMetric_
+                ? D2D1::ColorF(0x2F/255.0f, 0x80/255.0f, 0xED/255.0f)
+                : p.accent;
+            const std::wstring monKey = std::wstring(mb).substr(0, 7);
+            for (int i = 0; i < rows * cols; ++i) {
+                const int col = i % cols, row = i / cols;
+                const float x = gx + col * (cell + gap), y = gy + row * (ch + gap);
+                const std::wstring ds = wcn::DateAdd(mb, i - lead); // 该格真实日期 YYYY-MM-DD
+                const int dayNum = _wtoi(ds.substr(8, 2).c_str());
+                if (ds.substr(0, 7) != monKey) {
+                    // 非本月：灰色底 + 灰色日期
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + cell, y + ch), 5, 5), ctrlBg.Get());
+                    Text(std::to_wstring(dayNum), x, y + (ch - 18) / 2, cell, 18, fSmall.Get(), sub.Get(),
+                         DWRITE_TEXT_ALIGNMENT_CENTER);
+                    continue;
+                }
+                const unsigned long long v = heatMetric_ ? heatPts[size_t(dayNum - 1)].delivered
+                                                          : heatPts[size_t(dayNum - 1)].received;
+                { // hover 命中缓存：整格矩形 + 当天收到/通知
+                    ChartHot h;
+                    h.r = D2D1::RectF(x, y, x + cell, y + ch);
+                    h.day = ds;
+                    h.recv = heatPts[size_t(dayNum - 1)].received;
+                    h.done = heatPts[size_t(dayNum - 1)].delivered;
+                    chartHot_.push_back(std::move(h));
+                }
+                const float a = v ? (0.26f + 0.74f * float(v) / float(hmx)) : 0.06f;
+                ComPtr<ID2D1SolidColorBrush> br;
+                rt->CreateSolidColorBrush(D2D1::ColorF(metricCol.r, metricCol.g, metricCol.b, a), br.GetAddressOf());
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + cell, y + ch), 5, 5), br.Get());
+                // 日期数字：深色底用白字，浅色底用灰色字
+                ComPtr<ID2D1SolidColorBrush> fg;
+                rt->CreateSolidColorBrush(a > 0.55f ? D2D1::ColorF(1, 1, 1) : p.sub, fg.GetAddressOf());
+                Text(std::to_wstring(dayNum), x, y + (ch - 18) / 2, cell, 18, fSmall.Get(), fg.Get(),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        } else {
+            // ===== 柱状图 / 趋势图：收到 + 处理 双数据 =====
+            const float gx = rDailyChart.left + 16, gy = rDailyChart.top + 42;
+            const float gw = rDailyChart.right - rDailyChart.left - 32;
+            const float gh = rDailyChart.bottom - gy - 30;
+            ComPtr<ID2D1SolidColorBrush> recvB, doneB, recvSoft;
+            rt->CreateSolidColorBrush(p.accent, recvB.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(0x2F/255.0f, 0x80/255.0f, 0xED/255.0f), doneB.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(0x07/255.0f, 0xC1/255.0f, 0x60/255.0f, 0.45f), recvSoft.GetAddressOf());
+
+            if (dailyView_ == 0) {
+                // 柱状图：每天两根柱
+                const float slot = n ? gw / n : gw;
+                const float bw = std::min<float>(slot * 0.30f, 13);
+                for (int i = 0; i < n; ++i) {
+                    const float base = gy + gh;
+                    const float hr = pts[i].received ? std::max<float>(3, gh * float(pts[i].received) / float(mx)) : 2;
+                    const float hd = pts[i].delivered ? std::max<float>(3, gh * float(pts[i].delivered) / float(mx)) : 2;
+                    const float cx = gx + slot * i + (slot - bw * 2 - 3) / 2;
+                    { // hover 命中缓存：整条 slot 都可命中（日期标签到顶部）
+                        ChartHot h;
+                        h.r = D2D1::RectF(gx + slot * i, gy - 6, gx + slot * (i + 1), gy + gh + 24);
+                        h.day = pts[i].day;
+                        h.recv = pts[i].received;
+                        h.done = pts[i].delivered;
+                        chartHot_.push_back(std::move(h));
+                    }
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx, base - hr, cx + bw, base), 2, 2),
+                                             (i == n - 1) ? recvB.Get() : recvSoft.Get());
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + bw + 3, base - hd, cx + bw * 2 + 3, base), 2, 2),
+                                             doneB.Get());
+                    if ((n <= 7 || i % 5 == 0))
+                        Text(pts[i].label, gx + slot * i - 6, gy + gh + 6, slot + 12, 16, fSmall.Get(), sub.Get(),
+                             DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            } else {
+                // 趋势图：两条平滑曲线（Catmull-Rom 三次贝塞尔）
+                auto drawSmooth = [&](const std::vector<D2D1_POINT_2F>& vp, ID2D1Brush* brush) {
+                    if (vp.size() < 2) return;
+                    ComPtr<ID2D1PathGeometry> path;
+                    if (SUCCEEDED(d2d->CreatePathGeometry(&path))) {
+                        ComPtr<ID2D1GeometrySink> sink;
+                        if (SUCCEEDED(path->Open(&sink))) {
+                            sink->BeginFigure(vp[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                            for (size_t i = 0; i + 1 < vp.size(); ++i) {
+                                const D2D1_POINT_2F p0 = vp[std::max<int>(0, int(i) - 1)];
+                                const D2D1_POINT_2F p1 = vp[i];
+                                const D2D1_POINT_2F p2 = vp[i + 1];
+                                const D2D1_POINT_2F p3 = vp[std::min<int>(int(vp.size()) - 1, int(i) + 2)];
+                                const D2D1_POINT_2F c1 = D2D1::Point2F(p1.x + (p2.x - p0.x) / 6, p1.y + (p2.y - p0.y) / 6);
+                                const D2D1_POINT_2F c2 = D2D1::Point2F(p2.x - (p3.x - p1.x) / 6, p2.y - (p3.y - p1.y) / 6);
+                                sink->AddBezier(D2D1::BezierSegment(c1, c2, p2));
+                            }
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->Close();
+                            rt->DrawGeometry(path.Get(), brush, 2.0f);
+                        }
+                    }
+                };
+                // x 坐标与柱状图对齐：每天取 slot 中心，曲线点/日期标签落在柱子正上方
+                const float slot = n ? gw / n : gw;
+                std::vector<D2D1_POINT_2F> vr, vd;
+                for (int i = 0; i < n; ++i) {
+                    const float px = gx + slot * i + slot / 2;
+                    vr.push_back(D2D1::Point2F(px, gy + gh - gh * float(pts[i].received) / float(mx)));
+                    vd.push_back(D2D1::Point2F(px, gy + gh - gh * float(pts[i].delivered) / float(mx)));
+                    { // hover 命中缓存：整条 slot 都可命中
+                        ChartHot h;
+                        h.r = D2D1::RectF(gx + slot * i, gy - 6, gx + slot * (i + 1), gy + gh + 24);
+                        h.day = pts[i].day;
+                        h.recv = pts[i].received;
+                        h.done = pts[i].delivered;
+                        chartHot_.push_back(std::move(h));
+                    }
+                }
+                drawSmooth(vr, recvB.Get());
+                drawSmooth(vd, doneB.Get());
+                for (int i = 0; i < n; ++i) {
+                    rt->FillEllipse(D2D1::Ellipse(vr[i], 2, 2), recvB.Get());
+                    rt->FillEllipse(D2D1::Ellipse(vd[i], 2, 2), doneB.Get());
+                    // 日期坐标与柱状图对齐：同样用 slot*(i+0.5) 的中心位置
+                    if ((n <= 7 || i % 5 == 0))
+                        Text(pts[i].label, gx + slot * i - 6, gy + gh + 6, slot + 12, 16, fSmall.Get(), sub.Get(),
+                             DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
+        }
+
+        // ===== 日期选择浮层（参考图：« ‹ 年 月 › » + 日/周日历或月份宫格） =====
+        if (calOpen_) {
+            ComPtr<ID2D1SolidColorBrush> calWhite, calGray;
+            rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), calWhite.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(p.text.r, p.text.g, p.text.b, 0.32f), calGray.GetAddressOf());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rCalCard, 10, 10), card.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rCalCard, 10, 10), border.Get(), 1.0f);
+            // 标题：年 月（居中）+ 左右四个翻页箭头
+            wchar_t ym[32]; swprintf_s(ym, L"%d 年  %02d 月", calYear_, calMon_);
+            Text(ym, rCalCard.left + 64, rCalCard.top + 5, rCalCard.right - rCalCard.left - 128, 30,
+                 fBody.Get(), text.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            const wchar_t* arrows[4] = {L"«", L"‹", L"›", L"»"};
+            const D2D1_RECT_F* ar[4] = {&rCalPrevYear, &rCalPrev, &rCalNext, &rCalNextYear};
+            const int ah[4] = {kCalPrevYear, kCalPrev, kCalNext, kCalNextYear};
+            for (int i = 0; i < 4; ++i)
+                Text(arrows[i], ar[i]->left, ar[i]->top, ar[i]->right - ar[i]->left, ar[i]->bottom - ar[i]->top,
+                     fStatNum.Get(), hover == ah[i] ? accent.Get() : sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            if (calMode_ == 5) {
+                // 月：3 列 × 4 行宫格，选中月蓝底
+                for (int i = 0; i < 12; ++i) {
+                    const int mon = i + 1;
+                    const bool sel = mon == calMon_;
+                    const bool hot = hover == kCalMon0 + i;
+                    if (sel) rt->FillRoundedRectangle(D2D1::RoundedRect(rCalMonCell[i], 6, 6), accent.Get());
+                    else if (hot) rt->FillRoundedRectangle(D2D1::RoundedRect(rCalMonCell[i], 6, 6), hoverBrush.Get());
+                    Text(std::to_wstring(mon) + L"月", rCalMonCell[i].left, rCalMonCell[i].top,
+                         rCalMonCell[i].right - rCalMonCell[i].left, rCalMonCell[i].bottom - rCalMonCell[i].top,
+                         fBody.Get(), sel ? calWhite.Get() : (hot ? text.Get() : sub.Get()), DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            } else {
+                // 星期表头（周一起）
+                const wchar_t* wd[7] = {L"一", L"二", L"三", L"四", L"五", L"六", L"日"};
+                const float cw7 = (rCalDay[6].right - rCalDay[0].left) / 7;
+                for (int c = 0; c < 7; ++c)
+                    Text(wd[c], rCalDay[0].left + c * cw7, rCalCard.top + 38, cw7, 16,
+                         fSmall.Get(), sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                // 逐格：显示本月 + 上下月补位日期；日模式非本月灰、不铺整周底；周模式两端深绿中间浅绿
+                const std::wstring selWeek = calFrom_.empty() ? std::wstring{} : wcn::WeekStart(calFrom_);
+                const std::wstring selDay = calFrom_.empty() ? std::wstring{} : calFrom_;
+                ComPtr<ID2D1SolidColorBrush> greenSoft, greenMid;
+                rt->CreateSolidColorBrush(D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.28f), greenSoft.GetAddressOf());
+                rt->CreateSolidColorBrush(D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, 0.55f), greenMid.GetAddressOf());
+                for (int i = 0; i < 42; ++i) {
+                    bool inMonth = false;
+                    const std::wstring ds = CalCellDateAny(i, inMonth);
+                    const int col = i % 7;                       // 0=周一 ... 6=周日
+                    const bool hot = hover == kCalDay0 + i;
+                    const bool inRange = calMode_ == 4 || calMode_ == 6; // 周 / 自定义：按区间取选中
+                    const bool sel = inRange ? (ds >= calFrom_ && ds <= calTo_) : (ds == selDay);
+                    // 日：只有选中日绿实心，不铺整周底
+                    // 周：选中周内周一(0)/周日(6)深绿、中间浅绿
+                    // 自定义：区间两端（起止）深绿、中间浅绿
+                    bool solid = false;
+                    if (calMode_ == 3) solid = sel;
+                    else if (calMode_ == 4 && sel) solid = (col == 0 || col == 6);
+                    else if (calMode_ == 6 && sel) solid = (ds == calFrom_ || ds == calTo_);
+                    if (solid) {
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(rCalDay[i], 4, 4), accent.Get());
+                    } else if (inRange && sel) {
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(rCalDay[i], 4, 4), greenSoft.Get());
+                    } else if (hot) {
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(rCalDay[i], 4, 4), hoverBrush.Get());
+                    }
+                    const int dd = _wtoi(ds.substr(8, 2).c_str());
+                    // 悬停 → 绿字；选中实心 → 白字；区间中间(浅绿底) → 灰字；非本月 → 灰字；其余 → 次文字
+                    ID2D1Brush* fg = sub.Get();
+                    if (solid) fg = calWhite.Get();
+                    else if (hot) fg = accent.Get();
+                    else if (inRange && sel) fg = sub.Get();
+                    else if (!inMonth) fg = calGray.Get();
+                    Text(std::to_wstring(dd), rCalDay[i].left, rCalDay[i].top,
+                         rCalDay[i].right - rCalDay[i].left, rCalDay[i].bottom - rCalDay[i].top,
+                         fBody.Get(), fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
+            // 自定义：底部「取消 / 确定」；日/周/月点选即生效不显示按钮
+            if (calMode_ == 6) {
+                const wchar_t* tip = calDrag_ == 0 ? L"点选起始日期" : L"点选结束日期";
+                Text(tip, rCalCard.left + 16, rCalCard.top + rCalCard.bottom - 76, rCalCard.right - rCalCard.left - 32, 18,
+                     fSmall.Get(), sub.Get());
+                auto calBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int h, bool primary) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), primary ? accent.Get() : ctrlBg.Get());
+                    ComPtr<ID2D1SolidColorBrush> fg;
+                    rt->CreateSolidColorBrush(primary ? D2D1::ColorF(1, 1, 1) : p.text, fg.GetAddressOf());
+                    Text(label, r.left, r.top, r.right - r.left, r.bottom - r.top, fSmall.Get(), fg.Get(),
+                         DWRITE_TEXT_ALIGNMENT_CENTER);
+                };
+                calBtn(rCalCancel, L"取消", hover == kCalCancel, false);
+                calBtn(rCalOk, L"确定", hover == kCalOk, true);
+            }
+        }
+
+        // ===== 热力图月份选择浮层（悬停「年月」按钮弹出）=====
+        if (heatMonOpen_) {
+            ComPtr<ID2D1SolidColorBrush> monWhite, monGray;
+            rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), monWhite.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(p.text.r, p.text.g, p.text.b, 0.32f), monGray.GetAddressOf());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(rHeatMonCard, 10, 10), card.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(rHeatMonCard, 10, 10), border.Get(), 1.0f);
+            wchar_t ym[32]; swprintf_s(ym, L"%d 年", heatMonYear_);
+            Text(ym, rHeatMonCard.left + 40, rHeatMonCard.top + 6, rHeatMonCard.right - rHeatMonCard.left - 80, 30,
+                 fBody.Get(), text.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            const wchar_t* arrows[2] = {L"‹", L"›"};
+            const D2D1_RECT_F* ar[2] = {&rHeatMonPrevYear, &rHeatMonNextYear};
+            const int ah[2] = {kHeatMonPrevYear, kHeatMonNextYear};
+            for (int i = 0; i < 2; ++i)
+                Text(arrows[i], ar[i]->left, ar[i]->top, ar[i]->right - ar[i]->left, ar[i]->bottom - ar[i]->top,
+                     fStatNum.Get(), hover == ah[i] ? accent.Get() : sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (int i = 0; i < 12; ++i) {
+                const int mon = i + 1;
+                const bool sel = mon == heatMon_ && heatMonYear_ == heatYear_;
+                const bool hot = hover == kHeatMon0 + i;
+                if (sel) rt->FillRoundedRectangle(D2D1::RoundedRect(rHeatMonCell[i], 6, 6), accent.Get());
+                else if (hot) rt->FillRoundedRectangle(D2D1::RoundedRect(rHeatMonCell[i], 6, 6), hoverBrush.Get());
+                Text((std::to_wstring(mon) + L"月").c_str(), rHeatMonCell[i].left, rHeatMonCell[i].top,
+                     rHeatMonCell[i].right - rHeatMonCell[i].left, rHeatMonCell[i].bottom - rHeatMonCell[i].top,
+                     fBody.Get(), sel ? monWhite.Get() : (hot ? text.Get() : sub.Get()), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+
+        // ===== 图表 hover 数据提示：画在最上层（浮层打开时不显示）=====
+        if (chartHotSel_ >= 0 && chartHotSel_ < int(chartHot_.size()) && !calOpen_ && !heatMonOpen_) {
+            const ChartHot& h = chartHot_[size_t(chartHotSel_)];
+            const float TW = 110, TH = 78;
+            // 跟随鼠标浮动：默认放鼠标右下，靠近边缘时翻到左上，始终 clamp 在图表卡内
+            float tx = chartMouseX_ + 14;
+            float ty = chartMouseY_ + 12;
+            if (tx + TW > rDailyChart.right - 4) tx = chartMouseX_ - TW - 14;
+            if (ty + TH > rDailyChart.bottom - 4) ty = chartMouseY_ - TH - 12;
+            tx = std::max<float>(rDailyChart.left + 4, std::min<float>(tx, rDailyChart.right - TW - 4));
+            ty = std::max<float>(rDailyChart.top + 2, std::min<float>(ty, rDailyChart.bottom - TH - 4));
+            const D2D1_RECT_F tipRect = D2D1::RectF(tx, ty, tx + TW, ty + TH);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(tipRect, 8, 8), card.Get());
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(tipRect, 8, 8), border.Get(), 1.0f);
+            // 日期去掉年份：YYYY-MM-DD → MM-DD
+            const std::wstring dayShort = h.day.size() >= 5 ? h.day.substr(5) : h.day;
+            Text(dayShort, tx + 10, ty + 8, TW - 20, 18, fSmall.Get(), sub.Get());
+            ComPtr<ID2D1SolidColorBrush> tipRecv, tipDone;
+            rt->CreateSolidColorBrush(p.accent, tipRecv.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(0x2F/255.0f, 0x80/255.0f, 0xED/255.0f), tipDone.GetAddressOf());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tx + 10, ty + 37, tx + 20, ty + 45), 2, 2), tipRecv.Get());
+            Text(L"收到 " + std::to_wstring(h.recv), tx + 26, ty + 33, TW - 36, 18, fSmall.Get(), text.Get());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tx + 10, ty + 59, tx + 20, ty + 67), 2, 2), tipDone.Get());
+            Text(L"通知 " + std::to_wstring(h.done), tx + 26, ty + 55, TW - 36, 18, fSmall.Get(), text.Get());
+        }
+    } else if (mode == kAbout) {
         // 说明文案在上、版本/作者在下：图标和「微信通知」标题已删。
         Text(L"把微信新消息显示为桌面通知。", pad + 12, 92, W - pad * 2 - 24, 20, fBody.Get(), text.Get());
         Text(L"只读 UI Automation，不修改微信、不注入进程。", pad + 12, 114, W - pad * 2 - 24, 20, fBody.Get(), sub.Get());
@@ -4774,7 +5554,93 @@ void Panel::OnMouseMove(int px, int py)
         hover = hit;
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+    // 每日统计：悬停「周/月/自定义」按钮 → 延迟弹日历；离开则取消（点击已在 OnDown/OnUp 取消）
+    // 热力图视图下第二行是「收到/通知 + 切月」，不弹日历
+    if (mode == kDailyStats && !calOpen_ && dailyView_ != 2) {
+        int wantHoverCal = 0;
+        if (hit == kDailyRange + 2) wantHoverCal = 4; // 周（按钮 index 2 → r=4）
+        else if (hit == kDailyRange + 3) wantHoverCal = 5; // 月（按钮 index 3 → r=5）
+        else if (hit == kDailyRange + 4) wantHoverCal = 6; // 自定义（按钮 index 4 → r=6）
+        if (wantHoverCal != calHoverMode_) {
+            calHoverMode_ = wantHoverCal;
+            KillTimer(hwnd, kCalHoverTimer);
+            if (wantHoverCal)
+                SetTimer(hwnd, kCalHoverTimer, kCalHoverMs, nullptr);
+        }
+    } else if (calHoverMode_) {
+        calHoverMode_ = 0;
+        KillTimer(hwnd, kCalHoverTimer);
+    }
+    // 热力图：悬停「年月」按钮延迟弹月份浮层；浮层开着且鼠标移开 → 1 秒自动关闭
+    if (mode == kDailyStats && dailyView_ == 2) {
+        const bool onMonBtn = InRect(rHeatThisMon, x, y);
+        if (!heatMonOpen_) {
+            const int want = onMonBtn ? 1 : 0;
+            if (want != heatMonHover_) {
+                heatMonHover_ = want;
+                KillTimer(hwnd, kHeatMonHoverTimer);
+                if (want)
+                    SetTimer(hwnd, kHeatMonHoverTimer, kCalHoverMs, nullptr);
+            }
+        } else if (heatMonAutoClose_) {
+            const bool onFloat = InRect(rHeatMonCard, x, y) || onMonBtn;
+            if (onFloat) KillTimer(hwnd, kHeatMonAutoCloseTimer);
+            else SetTimer(hwnd, kHeatMonAutoCloseTimer, kCalAutoCloseMs, nullptr);
+        }
+    } else {
+        heatMonHover_ = 0;
+        KillTimer(hwnd, kHeatMonHoverTimer);
+    }
+    // 悬停弹出的浮层：移到另一个「周/月/自定义」按钮 → 立即切换对应日历
+    if (mode == kDailyStats && dailyView_ != 2 && calOpen_ && calAutoClose_ && !InRect(rCalCard, x, y)) {
+        int want = 0;
+        if (InRect(rDailyRange[2], x, y)) want = 4;
+        else if (InRect(rDailyRange[3], x, y)) want = 5;
+        else if (InRect(rDailyRange[4], x, y)) want = 6;
+        if (want && want != calMode_)
+            CalOpenForMode(want, true); // 立即切换浮层内容（仍保持悬停自动关闭）
+    }
+    // 悬停弹出的浮层：移到「7天/30天」按钮 → 立即关闭日历（这两个按钮无对应日历）
+    if (mode == kDailyStats && dailyView_ != 2 && calOpen_ && calAutoClose_ &&
+        (InRect(rDailyRange[0], x, y) || InRect(rDailyRange[1], x, y))) {
+        calOpen_ = false;
+        calAutoClose_ = false;
+        calDrag_ = 0;
+        KillTimer(hwnd, kCalAutoCloseTimer);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    // 悬停弹出的浮层：鼠标在浮层卡片或三个日历按钮上 → 保持；移开 → 1 秒后自动关闭
+    if (mode == kDailyStats && dailyView_ != 2 && calOpen_ && calAutoClose_) {
+        const bool onCal = InRect(rCalCard, x, y) ||
+                           InRect(rDailyRange[2], x, y) || InRect(rDailyRange[3], x, y) ||
+                           InRect(rDailyRange[4], x, y); // 周/月/自定义 index 2/3/4
+        if (onCal)
+            KillTimer(hwnd, kCalAutoCloseTimer); // 回到范围内：取消关闭
+        else
+            SetTimer(hwnd, kCalAutoCloseTimer, kCalAutoCloseMs, nullptr); // 移开：1 秒倒计时
+    }
+    // 图表 hover：命中缓存里的数据点 → 记录索引与鼠标位置并重绘 tooltip（跟随鼠标浮动）
+    if (mode == kDailyStats) {
+        int sel = -1;
+        if (!calOpen_ && !heatMonOpen_ && InRect(rDailyChart, x, y)) {
+            for (size_t i = 0; i < chartHot_.size(); ++i)
+                if (InRect(chartHot_[i].r, x, y)) { sel = int(i); break; }
+        }
+        if (sel >= 0) {
+            chartMouseX_ = x;
+            chartMouseY_ = y;
+            InvalidateRect(hwnd, nullptr, FALSE); // 位置变了也要重绘，tooltip 才跟手
+        }
+        if (sel != chartHotSel_) {
+            chartHotSel_ = sel;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
     const bool hand = hit == kClose || hit == kMore || hit == kBack || hit == kTest || hit == kCustomPos || hit == kAutostart ||
+                      (hit >= kDashStart && hit <= kDashSettings) ||
+                      (hit >= kDailyView0 && hit <= kDailyRange + 4) ||
+                      (hit >= kHeatRecv && hit <= kHeatNextMon) ||
+                      (hit >= kCalPrev && hit <= kCalCancel) ||
                       hit == kCardAvatarBtn ||
                       hit == kOpenConfig || hit == kOpenLog || hit == kCheckUpdate || hit == kGitHubLink ||
                       hit == kMuteNav || hit == kWatchNav ||
@@ -4798,6 +5664,15 @@ void Panel::OnMouseMove(int px, int py)
 void Panel::OnDown(int px, int py)
 {
     const float x = px / s, y = py / s;
+    // 鼠标按下说明是点击而非纯悬停：取消「周/月」悬停弹日历定时器
+    if (calHoverMode_) {
+        calHoverMode_ = 0;
+        KillTimer(hwnd, kCalHoverTimer);
+    }
+    if (heatMonHover_) {
+        heatMonHover_ = 0;
+        KillTimer(hwnd, kHeatMonHoverTimer);
+    }
     // 返回箭头也在标题栏范围内，先排除它，否则点它会变成拖动窗口。
     const bool onBack =
         (mode == kAdvanced || mode == kMuted || mode == kWatched || mode == kContent || mode == kProcs ||
@@ -4876,9 +5751,183 @@ void Panel::OnDown(int px, int py)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+std::wstring Panel::CalCellDate(int idx) const
+{
+    // 周一列 0 .. 周日列 6，6 行。根据 calYear_/calMon_ 算每格日期（非本月返回空）。
+    const int y = calYear_, m = calMon_;
+    const std::wstring first = [&] {
+        wchar_t b[32]; swprintf_s(b, L"%04d-%02d-01", y, m); return std::wstring(b);
+    }();
+    SYSTEMTIME st{};
+    st.wYear = WORD(y); st.wMonth = WORD(m); st.wDay = 1;
+    FILETIME ft{}; SystemTimeToFileTime(&st, &ft);
+    SYSTEMTIME d1{}; FileTimeToSystemTime(&ft, &d1);
+    const int dow = d1.wDayOfWeek;               // 0=周日
+    const int lead = (dow == 0) ? 6 : (dow - 1); // 月初前面空出的格数（周一起）
+    const int cellDay = idx - lead + 1;
+    if (cellDay < 1)
+        return {};
+    const int dim = _wtoi(wcn::MonthEnd(first).substr(8, 2).c_str());
+    if (cellDay > dim)
+        return {};
+    wchar_t b[32];
+    swprintf_s(b, L"%04d-%02d-%02d", y, m, cellDay);
+    return b;
+}
+
+std::wstring Panel::CalCellDateAny(int idx, bool& inMonth) const
+{
+    // 周一列 0 .. 周日列 6，42 格。第 0 格 = 本月 1 号往前 lead 天，可能落在上月；
+    // 第 41 格可能落在下月。返回真实日期，inMonth 标记是否属于当前显示月。
+    wchar_t b[32];
+    swprintf_s(b, L"%04d-%02d-01", calYear_, calMon_);
+    const std::wstring first = b;                 // 本月 1 号
+    const int dim = _wtoi(wcn::MonthEnd(first).substr(8, 2).c_str());
+    SYSTEMTIME st{};
+    st.wYear = WORD(calYear_); st.wMonth = WORD(calMon_); st.wDay = 1;
+    FILETIME ft{}; SystemTimeToFileTime(&st, &ft);
+    SYSTEMTIME d1{}; FileTimeToSystemTime(&ft, &d1);
+    const int dow = d1.wDayOfWeek;                       // 0=周日
+    const int lead = (dow == 0) ? 6 : (dow - 1);         // 月初前面空出的格数（周一起）
+    const int dayNum = idx - lead + 1;                   // 相对本月 1 号的天数，1..dim 为本月
+    inMonth = (dayNum >= 1 && dayNum <= dim);
+    // 以本月 1 号为基准加减天数，FILETIME 自动跨月归一（0→上月、32→下月）
+    return wcn::DateAdd(first, dayNum - 1);
+}
+
+void Panel::CalOpenForMode(int mode, bool fromHover)
+{
+    calMode_ = mode;
+    calOpen_ = true;
+    calDrag_ = 0;
+    calAutoClose_ = fromHover; // 悬停弹出→移开后 3 秒自动关；点击弹出（自定义）→常驻
+    KillTimer(hwnd, kCalAutoCloseTimer);
+    const std::wstring today = wcn::TodayString();
+    // 打开时按「今天」预填选中态：日=今天 / 周=本周 / 月=本月 / 自定义=已有区间或今天
+    if (mode == 3) { calFrom_ = calTo_ = today; }
+    else if (mode == 4) { calFrom_ = wcn::WeekStart(today); calTo_ = wcn::DateAdd(calFrom_, 6); }
+    else if (mode == 5) { calFrom_ = wcn::MonthStart(today); calTo_ = wcn::MonthEnd(today); }
+    else {
+        // 自定义：沿用已有区间；没有则从今天起，等待第二次点选
+        if (dailyCustomRange_ && !dailyFrom_.empty()) { calFrom_ = dailyFrom_; calTo_ = dailyTo_; }
+        else { calFrom_ = calTo_ = today; }
+    }
+    calYear_ = _wtoi(today.substr(0, 4).c_str());
+    calMon_ = _wtoi(today.substr(5, 2).c_str());
+    Layout();
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void Panel::SetDailyRange(int r)
+{
+    dailyRange_ = r;
+    const std::wstring today = wcn::TodayString();
+    switch (r) {
+    case 0: dailyFrom_ = dailyTo_ = today; dailyCustomRange_ = false; break;             // 实时
+    case 1: dailyFrom_ = wcn::DateAdd(today, -6); dailyTo_ = today; dailyCustomRange_ = false; break;
+    case 2: dailyFrom_ = wcn::DateAdd(today, -29); dailyTo_ = today; dailyCustomRange_ = false; break;
+    default: // 3 日 / 4 周 / 5 月 / 6 自定义：弹日历选，未选前先按今天
+        dailyFrom_ = dailyTo_ = today;
+        dailyCustomRange_ = (r == 6);
+        CalOpenForMode(r);
+        break;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void Panel::CalApply()
+{
+    if (calFrom_.empty() || calTo_.empty())
+        return;
+    dailyFrom_ = calFrom_;
+    dailyTo_ = calTo_;
+    dailyCustomRange_ = true;
+    calOpen_ = false;
+    calAutoClose_ = false;
+    calDrag_ = 0;
+    KillTimer(hwnd, kCalAutoCloseTimer);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void Panel::OnUp(int px, int py)
 {
     const float x = px / s, y = py / s;
+    // 热力图月份浮层模态
+    if (mode == kDailyStats && heatMonOpen_) {
+        const int hit = HitTest(x, y);
+        if (hit == kHeatMonPrevYear) { --heatMonYear_; InvalidateRect(hwnd, nullptr, FALSE); return; }
+        if (hit == kHeatMonNextYear) { ++heatMonYear_; InvalidateRect(hwnd, nullptr, FALSE); return; }
+        if (hit >= kHeatMon0 && hit <= kHeatMonLast) {
+            const int mon = hit - kHeatMon0 + 1;
+            heatYear_ = heatMonYear_; heatMon_ = mon;
+            heatMonOpen_ = false; heatMonAutoClose_ = false; heatMonHover_ = 0;
+            KillTimer(hwnd, kHeatMonAutoCloseTimer); KillTimer(hwnd, kHeatMonHoverTimer);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+        // 点浮层外：关闭
+        heatMonOpen_ = false; heatMonAutoClose_ = false; heatMonHover_ = 0;
+        KillTimer(hwnd, kHeatMonAutoCloseTimer); KillTimer(hwnd, kHeatMonHoverTimer);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    // 日历浮层模态
+    if (mode == kDailyStats && calOpen_) {
+        const int hit = HitTest(x, y);
+        if (hit == kCalPrevYear || hit == kCalPrev || hit == kCalNextYear || hit == kCalNext) {
+            if (hit == kCalPrevYear) calYear_ -= 1;
+            else if (hit == kCalNextYear) calYear_ += 1;
+            else if (hit == kCalPrev) {
+                if (--calMon_ < 1) { calMon_ = 12; --calYear_; }
+            } else {
+                if (++calMon_ > 12) { calMon_ = 1; ++calYear_; }
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+        if (hit == kCalCancel) { calOpen_ = false; calAutoClose_ = false; calDrag_ = 0; KillTimer(hwnd, kCalAutoCloseTimer); InvalidateRect(hwnd, nullptr, FALSE); return; }
+        if (hit == kCalOk) { CalApply(); return; }
+        // 月：3×4 宫格，点选即生效
+        if (hit >= kCalMon0 && hit < kCalMon0 + 12) {
+            const int mon = hit - kCalMon0 + 1;
+            wchar_t b[32];
+            swprintf_s(b, L"%04d-%02d-01", calYear_, mon);
+            calFrom_ = wcn::MonthStart(b);
+            calTo_ = wcn::MonthEnd(b);
+            CalApply(); // 日/周/月点选立即生效
+            return;
+        }
+            if (hit >= kCalDay0 && hit < kCalDay0 + 42) {
+                const std::wstring day = CalCellDate(hit - kCalDay0);
+                if (day.empty())
+                    return;
+                if (calMode_ == 3) { // 日：单选
+                    calFrom_ = calTo_ = day;
+                    CalApply();
+                } else if (calMode_ == 4) { // 周：点选日所在周（周一~周日）
+                    calFrom_ = wcn::WeekStart(day);
+                    calTo_ = wcn::DateAdd(calFrom_, 6);
+                    CalApply();
+                } else if (calMode_ == 6) { // 6 自定义：两次点选起止
+                    if (calDrag_ == 0) {
+                        calFrom_ = day; calTo_ = day; calDrag_ = 1; // 第一次：定起点
+                    } else {
+                        calTo_ = day;                              // 第二次：定终点
+                        if (calTo_ < calFrom_) std::swap(calFrom_, calTo_);
+                        calDrag_ = 0;
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return;
+            }
+            // 点浮层外：关闭浮层（日/周/月没有取消按钮，给个退出途径）
+            if (hit == kNone && !InRect(rCalCard, x, y)) {
+                calOpen_ = false; calAutoClose_ = false; calDrag_ = 0;
+                KillTimer(hwnd, kCalAutoCloseTimer);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return;
+        }
     if (scrollDrag_) {
         scrollDrag_ = false;
         if (GetCapture() == hwnd)
@@ -4886,6 +5935,32 @@ void Panel::OnUp(int px, int py)
         return;
     }
     const int hit = HitTest(x, y);
+    // 每日统计：5 个时间范围按钮（7天/30天/周/月/自定义）
+    if (mode == kDailyStats && hit >= kDailyRange && hit <= kDailyRange + 4) {
+        KillTimer(hwnd, kCalHoverTimer); // 点击优先：取消悬停弹日历
+        KillTimer(hwnd, kCalAutoCloseTimer);
+        calHoverMode_ = 0; calAutoClose_ = false;
+        const int i = hit - kDailyRange;
+        const int r = kRangeBtnR[i];
+        const std::wstring today = wcn::TodayString();
+        if (r == 4) { // 周：点击直接应用「当前周」，不弹日历
+            dailyRange_ = r;
+            dailyFrom_ = wcn::WeekStart(today);
+            dailyTo_ = wcn::DateAdd(dailyFrom_, 6);
+            dailyCustomRange_ = false;
+            calOpen_ = false;
+        } else if (r == 5) { // 月：点击直接应用「当前月」
+            dailyRange_ = r;
+            dailyFrom_ = wcn::MonthStart(today);
+            dailyTo_ = wcn::MonthEnd(today);
+            dailyCustomRange_ = false;
+            calOpen_ = false;
+        } else {
+            SetDailyRange(r);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     // 标题小窗打开时点窗外来：提交并关闭（输入框/确定除外）
     if (mode == kSources && sourceModal_ && hit != kSourceModalField && hit != kSourceModalSep &&
         hit != kSourceModalOk && hit != kSourceModalNo) {
@@ -4914,6 +5989,54 @@ void Panel::OnUp(int px, int py)
 
     switch (hit) {
     case kClose: Close(); return;
+    case kDashStart:
+    case kDashStop:
+    case kDashLaunch:
+    case kDashSettings:
+        if (g_dashboardAction)
+            g_dashboardAction(hit - kDashStart); // 0 启动通知 1 停止通知 2 启动微信 3 设置
+        if (g_dashboard && g_dashboard->hwnd)
+            InvalidateRect(g_dashboard->hwnd, nullptr, FALSE);
+        return;
+    case kDashStats:
+        OpenDailyStats(hwnd); // 仪表盘右上角「消息统计」
+        return;
+    case kDailyView0:
+    case kDailyView0 + 1:
+    case kDailyView0 + 2:
+        dailyView_ = hit - kDailyView0;
+        // 切视图：关掉所有浮层与 hover 提示，避免残留
+        heatMonOpen_ = false; heatMonAutoClose_ = false; heatMonHover_ = 0;
+        calOpen_ = false; calAutoClose_ = false; calHoverMode_ = 0; calDrag_ = 0;
+        chartHotSel_ = -1;
+        KillTimer(hwnd, kHeatMonHoverTimer); KillTimer(hwnd, kHeatMonAutoCloseTimer);
+        KillTimer(hwnd, kCalHoverTimer); KillTimer(hwnd, kCalAutoCloseTimer);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    case kHeatRecv:
+    case kHeatNotify:
+        heatMetric_ = hit - kHeatRecv; // 0 收到 1 通知
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    case kHeatPrevMon:
+    case kHeatThisMon:
+    case kHeatNextMon: {
+        const std::wstring today = wcn::TodayString();
+        const int ty = _wtoi(today.substr(0, 4).c_str()), tm = _wtoi(today.substr(5, 2).c_str());
+        if (hit == kHeatThisMon) {
+            // 月：一键回到当前月
+            heatYear_ = ty; heatMon_ = tm;
+        } else {
+            if (heatYear_ == 0 || heatMon_ == 0) { heatYear_ = ty; heatMon_ = tm; }
+            if (hit == kHeatPrevMon) {
+                if (--heatMon_ < 1) { heatMon_ = 12; --heatYear_; }
+            } else {
+                if (++heatMon_ > 12) { heatMon_ = 1; ++heatYear_; }
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     case kTab0:
     case kTab0 + 1:
     case kTab0 + 2:
@@ -5515,6 +6638,15 @@ void Panel::OnKey(WPARAM key)
         }
     }
     if (key == VK_ESCAPE) {
+        // 日期浮层开着：ESC 只关浮层
+        if (mode == kDailyStats && calOpen_) {
+            calOpen_ = false;
+            calAutoClose_ = false;
+            calDrag_ = 0;
+            KillTimer(hwnd, kCalAutoCloseTimer);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         // 标题小窗开着：ESC 只取消小窗，别把整个面板关了
         if (mode == kSources && sourceModal_) {
             sourceModal_ = false;
@@ -6043,9 +7175,20 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_MOUSELEAVE:
         KillTimer(hwnd, kHelpTimer);
+        KillTimer(hwnd, kCalHoverTimer);
+        self->calHoverMode_ = 0;
         self->helpHover = kNone;
         self->SetHelp(kNone);
         self->hover = kNone;
+        // 悬停浮层：鼠标直接移出窗口也启动 1 秒自动关闭
+        if (self->mode == kDailyStats && self->calOpen_ && self->calAutoClose_)
+            SetTimer(hwnd, kCalAutoCloseTimer, kCalAutoCloseMs, nullptr);
+        KillTimer(hwnd, kHeatMonHoverTimer);
+        self->heatMonHover_ = 0;
+        if (self->mode == kDailyStats && self->heatMonOpen_ && self->heatMonAutoClose_)
+            SetTimer(hwnd, kHeatMonAutoCloseTimer, kCalAutoCloseMs, nullptr);
+        if (self->mode == kDailyStats)
+            self->chartHotSel_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN:
@@ -6171,6 +7314,46 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 SetFocus(self->edit_);
                 SendMessageW(self->edit_, EM_SETSEL, 0, -1);
             }
+        } else if (wParam == kCalHoverTimer) {
+            KillTimer(hwnd, kCalHoverTimer);
+            const int m = self->calHoverMode_;
+            self->calHoverMode_ = 0;
+            // 悬停到点：仍在该按钮上才弹日历（周=4 / 月=5 / 自定义=6）
+            if (self->mode == kDailyStats && !self->calOpen_ && (m == 4 || m == 5 || m == 6))
+                self->CalOpenForMode(m, true); // 悬停弹出：标记需自动关闭
+        } else if (wParam == kCalAutoCloseTimer) {
+            KillTimer(hwnd, kCalAutoCloseTimer);
+            // 鼠标已移开 1 秒：关闭悬停弹出的浮层
+            if (self->mode == kDailyStats && self->calOpen_ && self->calAutoClose_) {
+                self->calOpen_ = false;
+                self->calAutoClose_ = false;
+                self->calDrag_ = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kHeatMonHoverTimer) {
+            KillTimer(hwnd, kHeatMonHoverTimer);
+            const int want = self->heatMonHover_;
+            self->heatMonHover_ = 0;
+            // 悬停到点：仍在「年月」按钮上才弹月份浮层
+            if (self->mode == kDailyStats && self->dailyView_ == 2 && want && !self->heatMonOpen_) {
+                self->heatMonOpen_ = true;
+                self->heatMonAutoClose_ = true;
+                {
+                    const std::wstring today = wcn::TodayString();
+                    self->heatMonYear_ = self->heatYear_ ? self->heatYear_ : _wtoi(today.substr(0, 4).c_str());
+                }
+                self->chartHotSel_ = -1; // 与图表 tooltip 互斥
+                KillTimer(hwnd, kHeatMonAutoCloseTimer);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kHeatMonAutoCloseTimer) {
+            KillTimer(hwnd, kHeatMonAutoCloseTimer);
+            if (self->mode == kDailyStats && self->heatMonOpen_ && self->heatMonAutoClose_) {
+                self->heatMonOpen_ = false;
+                self->heatMonAutoClose_ = false;
+                self->heatMonHover_ = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         } else if (wParam == kHelpTimer) {
             KillTimer(hwnd, kHelpTimer);
             const HelpTip* tip = HelpFor(self->helpHover, self->mode);
@@ -6251,6 +7434,10 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
         KillTimer(hwnd, kHelpTimer);
+        KillTimer(hwnd, kCalHoverTimer);
+        KillTimer(hwnd, kCalAutoCloseTimer);
+        KillTimer(hwnd, kHeatMonHoverTimer);
+        KillTimer(hwnd, kHeatMonAutoCloseTimer);
         self->hwnd = nullptr;
         self->edit_ = nullptr; // 子窗口随父窗口一起销毁
         self->numEdit_ = nullptr;
@@ -6363,6 +7550,9 @@ void SetUpdateCheck(UpdateCheck fn)
     g_updateCheck = std::move(fn);
 }
 
+void SetDashboardProvider(DashboardProvider fn) { g_dashboardProvider = std::move(fn); }
+void SetDashboardAction(DashboardAction fn) { g_dashboardAction = std::move(fn); }
+
 void SetUpdateStatus(const std::wstring& text, bool ok)
 {
     if (!g_about || !g_about->hwnd)
@@ -6400,6 +7590,66 @@ void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring
     g_about->hover = g_about->pressed = kNone;
     SetForegroundWindow(g_about->hwnd);
     InvalidateRect(g_about->hwnd, nullptr, FALSE);
+}
+
+void OpenDashboard(HWND owner)
+{
+    if (g_dashboard && g_dashboard->hwnd) {
+        SetForegroundWindow(g_dashboard->hwnd);
+        InvalidateRect(g_dashboard->hwnd, nullptr, FALSE);
+        return;
+    }
+    g_dashboard = std::make_unique<Panel>();
+    if (!g_dashboard->Create(kDashboard, owner, AppSettings{}, nullptr, {}, {}, {})) {
+        g_dashboard.reset();
+        Log(L"panel: 创建仪表盘窗口失败");
+    }
+}
+
+void RefreshDashboard()
+{
+    if (g_dashboard && g_dashboard->hwnd)
+        InvalidateRect(g_dashboard->hwnd, nullptr, FALSE);
+}
+
+void OpenDailyStats(HWND owner)
+{
+    if (g_dailyStats && g_dailyStats->hwnd) {
+        SetForegroundWindow(g_dailyStats->hwnd);
+        InvalidateRect(g_dailyStats->hwnd, nullptr, FALSE);
+        return;
+    }
+    g_dailyStats = std::make_unique<Panel>();
+    if (!g_dailyStats->Create(kDailyStats, owner, AppSettings{}, nullptr, {}, {}, {})) {
+        g_dailyStats.reset();
+        Log(L"panel: 创建每日统计窗口失败");
+    }
+}
+
+void ShowDashboardConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
+                          const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb)
+{
+    if (!g_dashboard || !g_dashboard->hwnd)
+        OpenDashboard(nullptr);
+    if (!g_dashboard || !g_dashboard->hwnd) {
+        if (cb)
+            cb(false);
+        return;
+    }
+    g_dashboard->confirmWhat_ = 3;
+    g_dashboard->confirmTitle_ = title;
+    g_dashboard->confirmBody_.clear();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i)
+            g_dashboard->confirmBody_ += L'\n';
+        g_dashboard->confirmBody_ += lines[i];
+    }
+    g_dashboard->confirmYes_ = yesText;
+    g_dashboard->confirmNo_ = noText;
+    g_dashboard->confirmCb_ = std::move(cb);
+    g_dashboard->hover = g_dashboard->pressed = kNone;
+    SetForegroundWindow(g_dashboard->hwnd);
+    InvalidateRect(g_dashboard->hwnd, nullptr, FALSE);
 }
 
 void OpenAbout(HWND owner)
@@ -6460,7 +7710,8 @@ void OpenProcs(HWND owner, const std::vector<std::wstring>& initial, SettingsCha
 bool PanelsOpen()
 {
     return (g_settings && g_settings->hwnd) || (g_about && g_about->hwnd) || (g_procs && g_procs->hwnd) ||
-           (g_principle && g_principle->hwnd);
+           (g_principle && g_principle->hwnd) || (g_dashboard && g_dashboard->hwnd) ||
+           (g_dailyStats && g_dailyStats->hwnd);
 }
 
 void CloseAllPanels()
@@ -6473,6 +7724,10 @@ void CloseAllPanels()
         g_procs->Close();
     if (g_principle && g_principle->hwnd)
         g_principle->Close();
+    if (g_dashboard && g_dashboard->hwnd)
+        g_dashboard->Close();
+    if (g_dailyStats && g_dailyStats->hwnd)
+        g_dailyStats->Close();
 }
 
 } // namespace wcn
