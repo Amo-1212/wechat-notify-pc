@@ -197,6 +197,8 @@ using UpdateCheck = std::function<void(HWND)>;
 void SetUpdateCheck(UpdateCheck fn);
 // 更新结果状态行：显示在关于页三个按钮下方（不是弹窗）。ok=true 用强调色，false 用警示色。
 void SetUpdateStatus(const std::wstring& text, bool ok);
+// 更新下载进度：任意线程可调用。-1=隐藏，0~100=百分比。
+void SetUpdateProgress(int percent);
 // 更新决策弹窗：面板内自绘确认框（关于页同款风格）。lines 支持多行；
 // cb 在用户点「是 / 否」后于 UI 线程回调，参数是是否确认。
 void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
