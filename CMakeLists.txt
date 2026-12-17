@@ -11,6 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(WeChatNotify WIN32
     src/main.cpp
+    src/stats.cpp
     src/card.cpp
     src/uia_reader.cpp
     src/wechat_parse.cpp
