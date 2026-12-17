@@ -47,7 +47,12 @@
 
 namespace {
 
-constexpr char kKey[] = "accessibility_enable_scheme\0";
+// 无障碍配置键：不同微信版本键名不同，逐个尝试适配。
+// 老 key 用于 4.2.1.11/4.2.1.52 等；新 key 用于后续版本。
+static const char* const kKeys[] = {
+    "accessibility_enable_scheme\0",
+    "accessibility_mode_show_scheme\0",
+};
 
 struct Section {
     std::string name;
@@ -241,51 +246,79 @@ int Analyze(PeImage& img, const Section*& text, std::map<uint32_t, SetterSite>& 
 {
     text = img.Find(".text");
     if (!text) { err = "找不到 .text 节"; return 1; }
-    // 1. 全文件搜 key 字符串
-    std::vector<size_t> key_offs;
-    const size_t klen = sizeof(kKey); // 含结尾 \0
-    for (size_t i = 0; i + klen <= img.data.size(); ++i) {
-        if (img.data[i] == 'a' && memcmp(&img.data[i], kKey, klen) == 0)
-            key_offs.push_back(i);
-    }
-    if (key_offs.empty()) { err = "找不到无障碍配置键（版本可能不适用）"; return 1; }
-    // 2. .text 里找引用 key 的 lea，定位所在函数
-    std::vector<uint32_t> ref_funcs;
-    for (size_t i = 0; i + 7 <= text->rsize; ++i) {
-        const uint8_t* p = &img.data[text->ptr + i];
-        if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D) continue;
-        if ((p[2] & 0xC7) != 0x05) continue;
-        const int32_t disp = *(const int32_t*)&p[3];
-        const uint64_t target = img.image_base + text->va + uint32_t(i + 7) + uint64_t(disp);
-        uint32_t key_rva = 0;
-        if (!img.OffToRva(key_offs[0], key_rva)) continue;
-        if (target != img.image_base + key_rva) continue;
-        if (const uint32_t* f = img.FuncOf(text->va + uint32_t(i))) {
-            if (std::find(ref_funcs.begin(), ref_funcs.end(), *f) == ref_funcs.end())
-                ref_funcs.push_back(*f);
+
+    // 逐个 key 尝试完整定位；命中即成功。保留最后一个失败原因，便于诊断。
+    for (const char* key : kKeys) {
+        found.clear();
+        std::string localErr;
+        // 1. 全文件搜该 key 字符串（含结尾 \0）
+        std::vector<size_t> key_offs;
+        const size_t klen = strlen(key) + 1;
+        for (size_t i = 0; i + klen <= img.data.size(); ++i) {
+            if (img.data[i] == key[0] && memcmp(&img.data[i], key, klen) == 0)
+                key_offs.push_back(i);
         }
-    }
-    if (ref_funcs.empty()) { err = "找不到引用无障碍配置键的代码"; return 1; }
-    // 3+4. 这些函数里的调用目标 → setter 形状
-    for (uint32_t f : ref_funcs) {
-        auto it = std::upper_bound(img.funcs.begin(), img.funcs.end(), f,
-            [](uint32_t v, const std::pair<uint32_t, uint32_t>& e) { return v < e.first; });
-        uint32_t fend = (it == img.funcs.begin()) ? f + 0x1000 : (it - 1)->second;
-        CollectSetters(img, f, fend, *text, found);
-    }
-    if (found.empty()) { err = "无法唯一定位无障碍开关写入函数（调用目标没有 setter 形状）"; return 1; }
-    if (found.size() > 1) {
-        err = "无法唯一定位无障碍开关写入函数：";
-        char buf[64];
-        for (auto& [rva, s] : found) {
-            snprintf(buf, sizeof buf, " flag=0x%X", rva);
-            err += buf;
+        if (key_offs.empty()) { localErr = "找不到无障碍配置键（版本可能不适用）"; err = localErr; continue; }
+        // 2. .text 里找引用 key 的 lea，定位所在函数。
+        //    near=0 精确匹配 key_va（老版本）；near=1 收集 lea 目标落在 key 邻接
+        //    hash 区（key_rva 起 0x200）的函数——新版本（4.2.1.53）key 只在配置表、
+        //    无直接 lea 引用，代码改引用其邻接 hash 串。
+        auto gatherRefFuncs = [&](bool nearby, std::vector<uint32_t>& refs) {
+            for (size_t ki = 0; ki < key_offs.size(); ++ki) {
+                uint32_t key_rva = 0;
+                if (!img.OffToRva(key_offs[ki], key_rva)) continue;
+                const uint64_t key_va = img.image_base + key_rva;
+                for (size_t i = 0; i + 7 <= text->rsize; ++i) {
+                    const uint8_t* p = &img.data[text->ptr + i];
+                    if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D) continue;
+                    if ((p[2] & 0xC7) != 0x05) continue;
+                    const int32_t disp = *(const int32_t*)&p[3];
+                    const uint64_t target = img.image_base + text->va + uint32_t(i + 7) + uint64_t(disp);
+                    if (nearby) {
+                        if (!(target > key_va && target < key_va + 0x200)) continue;
+                    } else if (target != key_va) continue;
+                    if (const uint32_t* f = img.FuncOf(text->va + uint32_t(i))) {
+                        if (std::find(refs.begin(), refs.end(), *f) == refs.end())
+                            refs.push_back(*f);
+                    }
+                }
+            }
+        };
+        auto collectFromFuncs = [&](const std::vector<uint32_t>& refs) {
+            found.clear();
+            for (uint32_t f : refs) {
+                auto it = std::upper_bound(img.funcs.begin(), img.funcs.end(), f,
+                    [](uint32_t v, const std::pair<uint32_t, uint32_t>& e) { return v < e.first; });
+                uint32_t fend = (it == img.funcs.begin()) ? f + 0x1000 : (it - 1)->second;
+                CollectSetters(img, f, fend, *text, found);
+            }
+        };
+        std::vector<uint32_t> ref_funcs;
+        gatherRefFuncs(false, ref_funcs);            // 精确
+        collectFromFuncs(ref_funcs);
+        if (found.empty()) {                         // 精确无 setter（含无引用）→ 试邻域
+            std::vector<uint32_t> near_funcs;
+            gatherRefFuncs(true, near_funcs);
+            collectFromFuncs(near_funcs);
         }
-        return 1;
+        if (found.empty()) { localErr = "找不到引用无障碍配置键的代码及其 setter"; err = localErr; continue; }
+        // 3+4. 这些函数里的调用目标 → setter 形状
+        if (found.empty()) { localErr = "无法唯一定位无障碍开关写入函数（调用目标没有 setter 形状）"; err = localErr; continue; }
+        if (found.size() > 1) {
+            localErr = "无法唯一定位无障碍开关写入函数：";
+            char buf[64];
+            for (auto& [rva, s] : found) {
+                snprintf(buf, sizeof buf, " flag=0x%X", rva);
+                localErr += buf;
+            }
+            err = localErr; continue;
+        }
+        const SetterSite& s = found.begin()->second;
+        if (img.data[s.flag_off] != 1) { localErr = "无障碍开关的初始值与预期不同"; err = localErr; continue; }
+        return 0; // 命中
     }
-    const SetterSite& s = found.begin()->second;
-    if (img.data[s.flag_off] != 1) { err = "无障碍开关的初始值与预期不同"; return 1; }
-    return 0;
+    if (err.empty()) err = "找不到无障碍配置键（版本可能不适用）";
+    return 1;
 }
 
 // ---------- 目标文件解析 ----------
@@ -459,7 +492,12 @@ void CoreLoad(Core& c, const std::vector<std::wstring>& extra_args)
     if (!ParsePe(c.img.data, c.img)) { c.error = L"不是支持的 x64 PE 文件"; return; }
     std::string aerr;
     if (Analyze(c.img, c.text, c.found, aerr)) {
-        c.error.assign(aerr.begin(), aerr.end());
+        // aerr 是 UTF-8 字节（工程 /utf-8 编译）。按字节直接 assign 到 wstring 会把
+        // 每个 UTF-8 字节当成一个 wchar_t，中文显示为乱码（错误：ﾆｸ...）。正确解码：
+        const int n = MultiByteToWideChar(CP_UTF8, 0, aerr.data(), int(aerr.size()), nullptr, 0);
+        c.error.assign(size_t(n), L'\0');
+        if (n > 0)
+            MultiByteToWideChar(CP_UTF8, 0, aerr.data(), int(aerr.size()), c.error.data(), n);
         return;
     }
     c.dll = dll;
