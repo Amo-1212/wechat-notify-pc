@@ -619,11 +619,19 @@ bool ReadHeldRows(IUIAutomationCacheRequest* cache, std::vector<HeldRow>& held, 
     return !rows.empty();
 }
 
+struct PendingNotice {
+    Notice notice;
+    ULONGLONG created = 0; // GetTickCount64：摘要可疑时暂缓回填的起点
+};
+
 struct Instance {
     std::wstring exe;
     HWND lastMain = nullptr;
     std::vector<HeldRow> held;
     std::map<std::wstring, ChatState> states;
+    // 微信 4.2 某些消息到达瞬间 UIA 只给未读变化，摘要为空/占位；下一轮读到真实摘要再回填。
+    // 只暂存摘要可疑的事件，正常消息不进这里，避免整体延迟。
+    std::vector<PendingNotice> pending;
     std::wstring signature; // 上一次的整表快照，用于日志判断是否读到新内容
     bool baseline = false;
     bool reading = false;
@@ -1209,6 +1217,8 @@ WeChatSource::~WeChatSource()
         CloseHandle(wake_);
 }
 
+unsigned long long WeChatSource::TakeReceived() { return received_.exchange(0); }
+
 void WeChatSource::SetBlockOfficial(bool on) { blockOfficial_ = on; }
 void WeChatSource::SetPostCards(bool on) { postCards_ = on; }
 void WeChatSource::SetNotifyExisting(bool on) { notifyExisting_ = on; }
@@ -1573,6 +1583,44 @@ void WeChatSource::Run()
     ULONGLONG lastLearn = 0;
     bool wasRunning = false;
 
+    // B：摘要滞后回填。微信偶尔在消息到达那一轮只给未读变化，摘要为空或占位「新消息」；
+    // 下一轮重读同一会话往往已有真实摘要。这里最多等 3 秒，超时仍发兜底文案，不丢通知。
+    constexpr ULONGLONG kPendingSummaryTimeoutMs = 3000;
+    auto emitNotice = [&](const Notice& n) {
+        if (!notices_)
+            return;
+        Log(L"wechat: 新消息 %s / %s", n.chat.c_str(), n.summary.c_str());
+        notices_(n);
+    };
+    auto flushPendingSummary = [&](Instance& inst,
+                                   const std::vector<std::pair<std::wstring, WeChatRow>>& rows, ULONGLONG tick) {
+        for (auto it = inst.pending.begin(); it != inst.pending.end();) {
+            bool done = false;
+            for (const auto& [key, row] : rows) {
+                (void)key;
+                if (row.chat != it->notice.chat || row.unread < it->notice.unread ||
+                    row.summary.empty() || row.summary == L"\u65b0\u6d88\u606f")
+                    continue;
+                Log(L"wechat: 摘要回填 %s / %s", row.chat.c_str(), row.summary.c_str());
+                it->notice.summary = row.summary;
+                emitNotice(it->notice);
+                it = inst.pending.erase(it);
+                done = true;
+                break;
+            }
+            if (done)
+                continue;
+            if (tick - it->created >= kPendingSummaryTimeoutMs) {
+                Log(L"wechat: 摘要回填超时，按兜底发出 %s / %s",
+                    it->notice.chat.c_str(), it->notice.summary.c_str());
+                emitNotice(it->notice);
+                it = inst.pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
     while (!stop_) {
         if (scanning_) { // 设置面板在滚动扫描：先别读，免得滚进来的未读被当成新消息
             WaitForWake(wake_, 200);
@@ -1674,6 +1722,7 @@ void WeChatSource::Run()
                 if (found) {
                     CapRows(rows, maxRows_.load());
                     Publish(rows);
+                    flushPendingSummary(inst, rows, tick);
                     DiffWeChatRows(rows, false, blockOfficial_, inst.states, false);
                     inst.unread = SumWeChatUnread(rows, blockOfficial_);
                     inst.baseline = true;
@@ -1786,6 +1835,7 @@ void WeChatSource::Run()
             if (found) {
                 CapRows(rows, maxRows_.load());
                 Publish(rows);
+                flushPendingSummary(inst, rows, tick);
             }
             if (inst.state < 2 || (inst.state == 3 && !fromHeld))
                 Log(L"wechat: 读取 pid %lu 会话列表（视图内 %zu 个会话）", pid, rows.size());
@@ -1837,6 +1887,11 @@ void WeChatSource::Run()
             for (Notice& ev : DiffWeChatRows(rows, inst.baseline, blockOfficial_, inst.states, true,
                                              inst.baseline ? false : notifyExisting_.load(), notifyMuted_.load(),
                                              allowSummaryOnly, atMeOn, atMeNames, notifyRedPacket_.load())) {
+                // 统计口径：只要 UIA 检测到一条新消息（未读上升/@我/红包/首读已存在）就算「收到」，
+                // 纯内存原子累加，随后被名单/勿扰/静音屏蔽、或摘要暂缓回填的都算在内。
+                // panelFetch 是面板取数那一轮，不是真实到达，不计；读计数由主线程抽取落盘，逐条不写盘。
+                if (ev.rose && !panelFetch)
+                    received_.fetch_add(1, std::memory_order_relaxed);
                 // 面板取数那一轮只更新状态和快照，不弹卡（否则翻面板会把未读消息弹出来）。
                 if (!ev.rose || !postCards_ || panelFetch)
                     continue;
@@ -1877,12 +1932,24 @@ void WeChatSource::Run()
                 }
                 ev.pid = pid;
                 ev.exe = inst.exe;
-                if (ev.summary.empty())
-                    ev.summary = L"\u65b0\u6d88\u606f";
-                if (notices_) {
-                    Log(L"wechat: 新消息 %s / %s", ev.chat.c_str(), ev.summary.c_str());
-                    notices_(ev);
+                // 摘要缺失/占位：先暂存，下一轮读到真实摘要再发；同一会话只留一条，避免重复卡。
+                if (ev.summary.empty() || ev.summary == L"\u65b0\u6d88\u606f") {
+                    const bool alreadyPending = std::ranges::any_of(inst.pending, [&](const PendingNotice& p) {
+                        return p.notice.chat == ev.chat;
+                    });
+                    if (!alreadyPending) {
+                        PendingNotice p;
+                        p.notice = ev;
+                        p.created = tick;
+                        if (p.notice.summary.empty())
+                            p.notice.summary = L"\u65b0\u6d88\u606f";
+                        inst.pending.push_back(std::move(p));
+                        Log(L"wechat: 摘要可疑，暂缓回填 %s / %s",
+                            ev.chat.c_str(), ev.summary.empty() ? L"(空)" : ev.summary.c_str());
+                    }
+                    continue;
                 }
+                emitNotice(ev);
             }
             inst.unread = SumWeChatUnread(rows, blockOfficial_);
             inst.baseline = true;
@@ -2738,6 +2805,19 @@ std::wstring BuildDiagnostics()
                     break;
                 out += std::format(L"      {:<44} {} / {}\r\n", cls, n, like[cls]);
             }
+            // 诊断 A：候选类名命中 0 时，把 ListItem 原文也打出来。
+            // 只看 CollectListItems 已抓到的 Name，不额外遍历 UIA 子树，避免把诊断做卡。
+            out += L"  → ListItem 原文样例（前 8 条，换行折叠为 |）：\r\n";
+            int shownRaw = 0;
+            for (const ListItemSample& it : items) {
+                if (shownRaw++ >= 8)
+                    break;
+                const WeChatRow parsed = ParseWeChatRow(it.name, {}, {});
+                out += std::format(L"      [{}] cls={} raw={}\r\n", shownRaw - 1, OnOneLine(it.cls), OnOneLine(it.name));
+                out += std::format(L"           解析: chat={} unread={} summary={}\r\n",
+                                   parsed.chat.empty() ? L"(空)" : OnOneLine(parsed.chat), parsed.unread,
+                                   OnOneLine(parsed.summary));
+            }
         }
 
         // 读不到行时再做两件事：① 把主窗口和所有子窗口逐个探一遍，排除「列表在别的 HWND 上」；
@@ -2748,7 +2828,7 @@ std::wstring BuildDiagnostics()
         }
 
         if (best > 0) {
-            out += std::format(L"  → 使用类名 {}，读到 {} 行，前 5 行原文与解析：\r\n", bestCls, best);
+            out += std::format(L"  → 使用类名 {}，读到 {} 行，前 20 行 raw 原文与解析：\r\n", bestCls, best);
             ComPtr<IUIAutomationCondition> one;
             VARIANT v{};
             v.vt = VT_BSTR;
@@ -2760,7 +2840,7 @@ std::wstring BuildDiagnostics()
                     SUCCEEDED(root->FindAllBuildCache(TreeScope_Descendants, one.Get(), cache.Get(), all.GetAddressOf())) && all) {
                     int n = 0;
                     all->get_Length(&n);
-                    for (int i = 0; i < n && i < 5; ++i) {
+                    for (int i = 0; i < n && i < 20; ++i) {
                         ComPtr<IUIAutomationElement> e;
                         if (FAILED(all->GetElement(i, e.GetAddressOf())) || !e)
                             continue;
@@ -2769,8 +2849,11 @@ std::wstring BuildDiagnostics()
                         e->get_CachedItemStatus(&status);
                         const std::wstring raw = name ? name : L"";
                         const WeChatRow r = ParseWeChatRow(raw, {}, status ? status : L"");
-                        out += std::format(L"      [{}] chat={} unread={} muted={} summary={}\r\n", i,
-                                           r.chat.empty() ? L"(空)" : r.chat, r.unread, int(r.muted), OnOneLine(r.summary));
+                        const bool suspicious = r.summary.empty() || r.summary == L"\u65b0\u6d88\u606f";
+                        out += std::format(L"      [{}] raw={}\r\n", i, OnOneLine(raw));
+                        out += std::format(L"         解析: chat={} unread={} muted={} summary={}{}\r\n",
+                                           r.chat.empty() ? L"(空)" : OnOneLine(r.chat), r.unread, int(r.muted),
+                                           OnOneLine(r.summary), suspicious ? L"  <<< 摘要缺失/占位" : L"");
                         SysFreeString(name);
                         SysFreeString(status);
                     }
