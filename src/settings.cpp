@@ -910,6 +910,7 @@ bool PickAvatarFile(HWND owner, const std::wstring& startDir, const std::wstring
 struct Panel {
     static constexpr UINT kScanDone = WM_APP + 21; // 后台扫描完成（PostMessage 回来）
     static constexpr UINT kBatchStep = WM_APP + 23; // 一键抓取：后台线程每抓完一个 PostMessage 一次
+    static constexpr UINT kUpdateProgress = WM_APP + 24; // 更新下载进度：wParam=百分比，-1 隐藏
 
     HWND hwnd = nullptr;
     HWND owner = nullptr;
@@ -1024,6 +1025,7 @@ struct Panel {
     std::wstring updateStatus_;                // 关于页按钮上方的两行状态文本（检查更新结果）
     bool updateStatusOk_ = true;               // 状态行颜色：true 强调色 / false 警示红
     int checkUpdatePhase_ = 0;                 // 0=空闲 1=检查中（按钮显示「检查中…」，防连点）
+    int updateProgress_ = -1;                  // 关于页下载进度条：-1 隐藏 / 0~100 百分比
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> avatarBmps_; // 图片路径 → 缩略图（渲染目标重建时要清）
     std::set<std::wstring> avatarBad_;                       // 解码失败的路径，别每帧重试
     std::wstring pickDir_;                                   // 手动选图的起点（探测一次）
@@ -1332,7 +1334,9 @@ bool Panel::Create(int m, HWND own, const AppSettings& settings, SettingsChanged
 
     const wchar_t* title = nullptr;
     TitleOf(m, title);
-    hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kPanelClass, title, WS_POPUP, x, y, w, h, nullptr, nullptr,
+    // v2.6：面板打开时任务栏显示窗口按钮，方便切回（原来是 TOOLWINDOW，任务栏/Alt-Tab 都不显示，
+    // 面板被盖住后容易找不到）。主程序 engine 在屏幕外且是 TOOLWINDOW，不会重复占任务栏。
+    hwnd = CreateWindowExW(WS_EX_APPWINDOW, kPanelClass, title, WS_POPUP, x, y, w, h, nullptr, nullptr,
                            wc.hInstance, this);
     if (!hwnd)
         return false;
@@ -4150,6 +4154,20 @@ void Panel::Paint()
                 rt->DrawTextLayout(D2D1::Point2F(sx, sy), layout.Get(), sb.Get());
             }
         }
+        // 下载进度条：状态文字区底部。updateProgress_=-1 隐藏；0 显示空槽，慢速下载也能立刻看到。
+        if (updateProgress_ >= 0) {
+            const float bx = ContentX() + 12, bw = ContentW() - 24;
+            const float by = rOpenCfg.top - 12, bh = 5;
+            const D2D1_RECT_F track = D2D1::RectF(bx, by, bx + bw, by + bh);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(track, bh / 2, bh / 2), ctrlBg.Get());
+            const int pct = std::max(0, std::min(100, updateProgress_));
+            if (pct > 0) {
+                ComPtr<ID2D1SolidColorBrush> fillBrush;
+                rt->CreateSolidColorBrush(p.accent, fillBrush.GetAddressOf());
+                const D2D1_RECT_F fill = D2D1::RectF(bx, by, bx + bw * pct / 100.0f, by + bh);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(fill, bh / 2, bh / 2), fillBrush.Get());
+            }
+        }
     } else if (mode == kDonate) {
         // 打赏页：版式照搬「实现原理」（宽 480 卡片 + 正文 + 分隔线），文案替换 + 二维码
         const float cardX = pad, cardW = float(W) - pad * 2;
@@ -6487,6 +6505,7 @@ void Panel::OnUp(int px, int py)
             break; // 检查中防连点
         checkUpdatePhase_ = 1;
         updateStatus_.clear();
+        updateProgress_ = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         if (g_updateCheck)
             g_updateCheck(hwnd);
@@ -7261,6 +7280,10 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case Panel::kUpdateProgress:
+        self->updateProgress_ = int(wParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case Panel::kScanDone: {
         std::vector<std::wstring> names;
         {
@@ -7563,6 +7586,13 @@ void SetUpdateStatus(const std::wstring& text, bool ok)
     InvalidateRect(g_about->hwnd, nullptr, FALSE);
 }
 
+void SetUpdateProgress(int percent)
+{
+    if (!g_about || !g_about->hwnd)
+        return;
+    PostMessageW(g_about->hwnd, Panel::kUpdateProgress, WPARAM(percent), 0);
+}
+
 void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring>& lines,
                        const std::wstring& yesText, const std::wstring& noText, std::function<void(bool)> cb)
 {
@@ -7576,6 +7606,7 @@ void ShowUpdateConfirm(const std::wstring& title, const std::vector<std::wstring
     }
     g_about->checkUpdatePhase_ = 0;
     g_about->updateStatus_.clear();
+    g_about->updateProgress_ = -1;
     g_about->confirmWhat_ = 3;
     g_about->confirmTitle_ = title;
     g_about->confirmBody_.clear();
