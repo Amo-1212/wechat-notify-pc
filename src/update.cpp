@@ -122,9 +122,9 @@ struct HttpResult {
     std::wstring error;
 };
 
-// 通用 GET：host + path（HTTPS），带超时与 User-Agent。
+// 通用 GET：host + path（HTTPS），带超时与 User-Agent。onProgress 可选，按接收字节回调。
 HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agent, DWORD connectMs = 6000,
-                   DWORD readMs = 20000)
+                   DWORD readMs = 20000, ProgressFn onProgress = nullptr)
 {
     HttpResult r;
     HINTERNET session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
@@ -167,6 +167,16 @@ HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agen
         if (status != 200) {
             r.error = L"HTTP 状态 " + std::to_wstring(status);
         } else {
+            // 重定向后的最终响应里取 Content-Length，作为进度分母。
+            unsigned long long total = 0;
+            wchar_t lenBuf[32]{};
+            DWORD lenSize = sizeof(lenBuf);
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_NO_HEADER_INDEX,
+                                    lenBuf, &lenSize, nullptr))
+                total = _wcstoui64(lenBuf, nullptr, 10);
+            unsigned long long done = 0;
+            if (onProgress)
+                onProgress(0, total);
             std::string body;
             DWORD avail = 0;
             while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
@@ -175,6 +185,9 @@ HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agen
                 if (!WinHttpReadData(req, buf.data(), avail, &read) || read == 0)
                     break;
                 body.append(buf.data(), read);
+                done += read;
+                if (onProgress)
+                    onProgress(done, total);
             }
             r.body = std::move(body);
             r.ok = true;
@@ -313,14 +326,14 @@ ReleaseInfo FetchLatestRelease()
 }
 
 bool DownloadAsset(const std::wstring& url, const std::wstring& dest, const std::wstring& digest,
-                   std::wstring& error)
+                   std::wstring& error, ProgressFn onProgress)
 {
     std::wstring host, path;
     if (!SplitUrl(url, host, path)) {
         error = L"下载链接不是 https URL";
         return false;
     }
-    HttpResult h = HttpGet(host.c_str(), path.c_str(), L"WeChatNotify-Updater-Download", 6000, 120000);
+    HttpResult h = HttpGet(host.c_str(), path.c_str(), L"WeChatNotify-Updater-Download", 6000, 120000, onProgress);
     if (!h.ok) {
         error = h.error;
         return false;
