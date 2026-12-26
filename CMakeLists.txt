@@ -13,6 +13,7 @@ add_executable(WeChatNotify WIN32
     src/main.cpp
     src/stats.cpp
     src/card.cpp
+    src/gpu_render.cpp
     src/uia_reader.cpp
     src/wechat_parse.cpp
     src/log.cpp
@@ -32,10 +33,19 @@ target_compile_definitions(WeChatNotify PRIVATE
 
 target_compile_options(WeChatNotify PRIVATE /utf-8 /EHsc /W4)
 
+# WGC / z-order 合成：C++/WinRT 投影头（Windows SDK 自带 cppwinrt）
+file(GLOB _wcn_winrt_inc "C:/Program Files (x86)/Windows Kits/10/Include/*/cppwinrt")
+if(_wcn_winrt_inc)
+    list(SORT _wcn_winrt_inc)
+    list(GET _wcn_winrt_inc -1 _wcn_winrt_inc)
+    target_include_directories(WeChatNotify PRIVATE "${_wcn_winrt_inc}")
+endif()
+
 target_link_libraries(WeChatNotify PRIVATE
     d2d1 dwrite windowscodecs uiautomationcore ole32 oleaut32
     user32 gdi32 shell32 shlwapi dwmapi comctl32 advapi32 version comdlg32
     windowsapp runtimeobject winhttp crypt32
+    d3d11 dxgi dcomp
 )
 
 # 独立小工具：只设置 SPI_SETSCREENREADER 标志，让微信 4.x 加载完整 UIA 树。
