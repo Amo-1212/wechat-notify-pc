@@ -6,13 +6,22 @@ IDI_APPICON ICON "wechatnotify_fixed.ico"
 // 打赏页二维码：内嵌 PNG（打赏页从 RCDATA 解码，exe 单文件即可分发）
 IDR_DONATE_PNG RCDATA "donate_qr.png"
 
+// 关于页「感谢支持」头像：内嵌 PNG
+IDR_SUPPORTER_PNG RCDATA "supporter_fish.png"
+
+// 打赏榜皇冠：内嵌 PNG（1~4 名）
+IDR_CROWN1_PNG RCDATA "crown_1.png"
+IDR_CROWN2_PNG RCDATA "crown_2.png"
+IDR_CROWN3_PNG RCDATA "crown_3.png"
+IDR_CROWN4_PNG RCDATA "crown_4.png"
+
 // 版本信息：让属性页看起来像个正经程序。
 // 注意资源名必须是数字 1：写成 VS_VERSION_INFO 会变成「字符串名资源」，
 // GetFileVersionInfo / 属性页都找不到，只剩字节躺在 exe 里。
 LANGUAGE 0x804, 0x2
 1 VERSIONINFO
-FILEVERSION 2,6,0,0
-PRODUCTVERSION 2,6,0,0
+FILEVERSION 2,7,0,0
+PRODUCTVERSION 2,7,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -24,11 +33,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription", "WeChatNotify"
-            VALUE "FileVersion", "2.6"
+            VALUE "FileVersion", "2.7"
             VALUE "InternalName", "WeChatNotify"
             VALUE "OriginalFilename", "WeChatNotify.exe"
             VALUE "ProductName", "WeChatNotify"
-            VALUE "ProductVersion", "2.6"
+            VALUE "ProductVersion", "2.7"
         END
     END
     BLOCK "VarFileInfo"
