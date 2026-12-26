@@ -1,6 +1,8 @@
 // GitHub Releases 检查更新：WinHTTP 拉取 latest，下载 asset 并校验 SHA256。
 #pragma once
 
+#include <windows.h>
+
 #include <functional>
 #include <string>
 
@@ -8,6 +10,16 @@ namespace wcn {
 
 // 下载进度回调：(已下载字节, 总字节)。total=0 表示服务器未给 Content-Length。
 using ProgressFn = std::function<void(unsigned long long done, unsigned long long total)>;
+
+struct HttpResult {
+    bool ok = false;
+    std::string body;
+    std::wstring error;
+};
+
+// 通用 HTTPS GET（跟随 302 重定向），供更新与在线打赏榜共用。
+HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agent, DWORD connectMs = 6000,
+                   DWORD readMs = 20000, ProgressFn onProgress = nullptr);
 
 struct ReleaseInfo {
     bool ok = false;
