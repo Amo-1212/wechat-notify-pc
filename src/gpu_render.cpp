@@ -554,6 +554,7 @@ bool GpuRenderer::RebuildCapture()
     if (InitZOrder())
         return true;
     Log(L"zorder: 捕获重建失败");
+    ok_ = false; // 立即回退 CPU 静态模糊，避免空白 frameCache_ 被当背景；由 TryRecover 5s 后重试
     return false;
 }
 
