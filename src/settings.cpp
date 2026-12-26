@@ -3,6 +3,7 @@
 // 单选、分段、开关、数字输入框都是自己画的，避免原生控件的旧版外观。
 #include "settings.h"
 
+#include "donors.h"
 #include "log.h"
 #include "resource.h"
 #include "stats.h"
@@ -222,6 +223,7 @@ enum Hit {
     // 规则页「消息获取」卡：GPU 实时渲染（CPU/GPU 模式切换）。
     // 放枚举末尾，避开所有区间型枚举，防止撞车。
     kGpuRealtime,
+    kDonateLink, // 打赏榜底部致谢文字：纯文字点击跳转打赏页（不做按钮外观）
 };
 
 
@@ -930,6 +932,7 @@ struct Panel {
     static constexpr UINT kScanDone = WM_APP + 21; // 后台扫描完成（PostMessage 回来）
     static constexpr UINT kBatchStep = WM_APP + 23; // 一键抓取：后台线程每抓完一个 PostMessage 一次
     static constexpr UINT kUpdateProgress = WM_APP + 24; // 更新下载进度：wParam=百分比，-1 隐藏
+    static constexpr UINT kDonorsRefresh = WM_APP + 77;  // 在线打赏榜拉取完成（donors.cpp）
 
     HWND hwnd = nullptr;
     HWND owner = nullptr;
@@ -960,6 +963,9 @@ struct Panel {
     ComPtr<ID2D1Bitmap> crownBmp_[4];
     int supporterBmpSize_ = 0;   // 已缓存的小鱼头像目标直径（px）
     int crownBmpWidth_[4] = {};  // 已缓存的皇冠目标宽度（px）
+    ComPtr<ID2D1Bitmap> donorBmp_[9]; // 在线打赏榜各席位头像（按渲染目标缓存）
+    int donorBmpSize_[9] = {};
+    std::wstring donorBmpFile_[9];
 
     float s = 1.0f;      // DPI 缩放
     int W = 340, H = 436; // DIP
@@ -970,7 +976,7 @@ struct Panel {
     D2D1_RECT_F rHelp{};     // 说明浮层的实际位置（点它只关浮层，不触发下面的控件）
 
     // 控件区域（DIP）
-    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenLog{}, rCheckUpdate{}, rDonateRank{}, rGitHubLink{};
+    D2D1_RECT_F rClose{}, rMode[4]{}, rTest{}, rCustomPos{}, rSec{}, rSeg[4]{}, rOpenLog{}, rCheckUpdate{}, rDonateRank{}, rGitHubLink{}, rDonateLink{};
     // 样式页第 1 张大卡：四组「标题行 + 按钮行」，标题各占一行
     D2D1_RECT_F rTitleMode{}, rTitleTheme{}, rTitlePos{}, rTitleName{}, rTitleOpen{}, rTitlePopup{};
     D2D1_RECT_F rPopup[2]{};
@@ -1569,6 +1575,12 @@ void Panel::Layout()
         rOpenLog = D2D1::RectF(cardX + 12, by, cardX + 12 + bw, by + 36);
         rCheckUpdate = D2D1::RectF(cardX + 22 + bw, by, cardX + 22 + 2 * bw, by + 36);
         rDonateRank = D2D1::RectF(cardX + 32 + 2 * bw, by, cardX + 32 + 3 * bw, by + 36);
+        return;
+    }
+
+    if (mode == kDonateRank) {
+        // 底部致谢文字命中区（无按钮外观，稍放宽便于点击）
+        rDonateLink = D2D1::RectF(cardX, float(H) - 50, cardX + cardW, float(H) - 22);
         return;
     }
 
@@ -2911,7 +2923,12 @@ int Panel::HitTest(float x, float y) const
             return kDonateRankBtn;
         return kNone;
     }
-    if (mode == kDonate || mode == kDonateRank) // 打赏/打赏榜页没有控件，只有关闭按钮
+    if (mode == kDonateRank) {
+        if (InRect(rDonateLink, x, y))
+            return kDonateLink;
+        return kNone;
+    }
+    if (mode == kDonate) // 打赏页没有控件，只有关闭按钮
         return kNone;
     if (mode == kAvatars) {
         if (InRect(rSearchBtn, x, y))
@@ -3329,6 +3346,7 @@ D2D1_RECT_F Panel::RectOfHit(int hit) const
     case kCheckUpdate: return rCheckUpdate;
     case kGitHubLink: return rGitHubLink;
     case kDonateRankBtn: return rDonateRank;
+    case kDonateLink: return rDonateLink;
     case kMore: return rMore;
     case kBack: return rBack;
     case kCardsField: return rCards;
@@ -3579,6 +3597,11 @@ void Panel::Paint()
         supporterBmpSize_ = 0;
         for (auto& c : crownBmp_) c.Reset();
         std::fill(std::begin(crownBmpWidth_), std::end(crownBmpWidth_), 0);
+        for (int i = 0; i < 9; ++i) {
+            donorBmp_[i].Reset();
+            donorBmpSize_[i] = 0;
+            donorBmpFile_[i].clear();
+        }
     }
 
     const Palette p = dark ? DarkPalette() : LightPalette();
@@ -4326,6 +4349,45 @@ void Panel::Paint()
                 }
             }
         };
+        // 从本地缓存文件加载在线头像，同样用 WIC HighQualityCubic 预缩
+        auto loadFilePng = [&](const std::wstring& path, ComPtr<ID2D1Bitmap>& out, int targetW,
+                               const wchar_t* what) {
+            out.Reset();
+            if (!wic || !rt || targetW <= 0 || path.empty()) return;
+            ComPtr<IWICBitmapDecoder> decoder;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            ComPtr<IWICBitmapScaler> scaler;
+            ComPtr<IWICFormatConverter> converter;
+            ComPtr<ID2D1Bitmap> bmp;
+            if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnDemand,
+                                                         decoder.GetAddressOf())) &&
+                decoder && SUCCEEDED(decoder->GetFrame(0, frame.GetAddressOf())) && frame) {
+                IWICBitmapSource* src = frame.Get();
+                UINT fw = 0, fh = 0;
+                frame->GetSize(&fw, &fh);
+                if (fw > 0 && fh > 0 && static_cast<UINT>(targetW) != fw) {
+                    const UINT tw = static_cast<UINT>(targetW);
+                    const UINT th = std::max(1U, static_cast<UINT>(std::lround(
+                        static_cast<double>(fh) * tw / fw)));
+                    if (SUCCEEDED(wic->CreateBitmapScaler(scaler.GetAddressOf())) &&
+                        SUCCEEDED(scaler->Initialize(frame.Get(), tw, th,
+                                                     WICBitmapInterpolationModeHighQualityCubic)))
+                        src = scaler.Get();
+                }
+                if (SUCCEEDED(wic->CreateFormatConverter(converter.GetAddressOf())) && converter &&
+                    SUCCEEDED(converter->Initialize(src, GUID_WICPixelFormat32bppPBGRA,
+                                                    WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                    WICBitmapPaletteTypeCustom))) {
+                    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                        96.0f, 96.0f);
+                    rt->CreateBitmapFromWicBitmap(converter.Get(), &props, bmp.GetAddressOf());
+                }
+            }
+            if (bmp) out = bmp;
+            else Log(L"panel: 打赏榜%s解码失败：%s", what, path.c_str());
+        };
         const UINT crownIds[4] = { IDR_CROWN1_PNG, IDR_CROWN2_PNG, IDR_CROWN3_PNG, IDR_CROWN4_PNG };
 
         // 按宽度等比预缩皇冠后 1:1 绘制（保持透明背景、无实时缩放锯齿）
@@ -4345,24 +4407,40 @@ void Panel::Paint()
                 rt->FillRectangle(D2D1::RectF(x, y, x + sz.width, y + sz.height), bb.Get());
             }
         };
-        // 圆形头像（occupied=小鱼 / 否则圆形人占位）+ 戴在头像上的皇冠 + 下方居中名字
-        auto drawSeat = [&](float cx, float avatarTop, float d, int crownIdx,
-                            float crownW, float crownBottom, const wchar_t* name, float nameY,
-                            bool occupied, float silDy = 0.0f) {
+        // 在线榜单（拉取失败时自动用内嵌默认榜，始终 9 项）
+        const auto snap = wcn::donors::Get();
+        // 圆形头像（在线头像 / 内嵌小鱼 / 人形占位）+ 戴在头像上的皇冠 + 下方居中名字
+        auto drawSeat = [&](int rank, float cx, float avatarTop, float d, int crownIdx,
+                            float crownW, float crownBottom, float nameY, float silDy = 0.0f) {
+            const auto& seat = snap.seats[rank - 1];
+            const bool occupied = !seat.name.empty() || !seat.avatar.empty();
+            const std::wstring label = seat.name.empty() ? L"虚以待位" : seat.name;
             const float cy = avatarTop + d / 2;
             const D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F(cx, cy), d / 2, d / 2);
-            if (occupied) {
-                loadPng(IDR_SUPPORTER_PNG, supporterBmp_, supporterBmpSize_,
-                        static_cast<int>(std::lround(d)), L"头像");
+            const int tw = static_cast<int>(std::lround(d));
+            ID2D1Bitmap* bmp = nullptr;
+            if (!seat.avatar.empty()) {
+                const std::wstring path = wcn::donors::AvatarPath(seat.avatar);
+                if (!path.empty()) {
+                    if (donorBmpFile_[rank - 1] != path || donorBmpSize_[rank - 1] != tw) {
+                        loadFilePng(path, donorBmp_[rank - 1], tw, L"在线头像");
+                        donorBmpFile_[rank - 1] = donorBmp_[rank - 1] ? path : std::wstring{};
+                        donorBmpSize_[rank - 1] = donorBmp_[rank - 1] ? tw : 0;
+                    }
+                    bmp = donorBmp_[rank - 1].Get();
+                }
+            } else if (seat.name == L"小鱼") {
+                loadPng(IDR_SUPPORTER_PNG, supporterBmp_, supporterBmpSize_, tw, L"头像");
+                bmp = supporterBmp_.Get();
             }
-            if (occupied && supporterBmp_) {
-                const D2D1_SIZE_F sz = supporterBmp_->GetSize();
+            if (bmp) {
+                const D2D1_SIZE_F sz = bmp->GetSize();
                 const float x = cx - sz.width / 2, y = cy - sz.height / 2;
                 ComPtr<ID2D1BitmapBrush> bb;
                 const D2D1_BITMAP_BRUSH_PROPERTIES bbp =
                     D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP);
                 const D2D1_BRUSH_PROPERTIES bp = D2D1::BrushProperties();
-                if (SUCCEEDED(rt->CreateBitmapBrush(supporterBmp_.Get(), &bbp, &bp, bb.GetAddressOf()))) {
+                if (SUCCEEDED(rt->CreateBitmapBrush(bmp, &bbp, &bp, bb.GetAddressOf()))) {
                     bb->SetTransform(D2D1::Matrix3x2F::Translation(x, y));
                     rt->FillEllipse(el, bb.Get());
                 }
@@ -4379,25 +4457,26 @@ void Panel::Paint()
             rt->DrawEllipse(el, border.Get(), 1.0f);
             // 皇冠像帽子戴在头像上：底边轻压头像上沿，切角自然衔接，下方不留空隙
             drawCrown(crownIdx, cx, crownBottom, crownW);
-            Text(name, cx - (d + 40) / 2, nameY, d + 40, 18, fSmall.Get(),
+            Text(label.c_str(), cx - (d + 40) / 2, nameY, d + 40, 18, fSmall.Get(),
                  occupied ? text.Get() : sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
         };
 
         const float cx = cardX + cardW / 2;
         const float row1NameY = cardTop + 146;
         // 第一行 3 位：中间最大（crown-1 宽80），左 crown-2 宽55，右 crown-3 宽48
-        drawSeat(cx - 126, cardTop + 88, 56, 1, 55, cardTop + 97, L"虚以待位", row1NameY, false, -4.0f);
-        drawSeat(cx + 126, cardTop + 88, 56, 2, 48, cardTop + 97, L"虚以待位", row1NameY, false, -4.0f);
-        drawSeat(cx,       cardTop + 70, 72, 0, 80, cardTop + 85, L"小鱼", row1NameY, true);
+        drawSeat(2, cx - 126, cardTop + 88, 56, 1, 55, cardTop + 97, row1NameY, -4.0f);
+        drawSeat(3, cx + 126, cardTop + 88, 56, 2, 48, cardTop + 97, row1NameY, -4.0f);
+        drawSeat(1, cx,       cardTop + 70, 72, 0, 80, cardTop + 85, row1NameY);
         // 第二行 6 位：一样大，统一 crown-4 宽30
         const float row2NameY = cardTop + 244;
         for (int i = 0; i < 6; ++i)
-            drawSeat(cx + (i - 2.5f) * 73, cardTop + 191, 46, 3, 30, cardTop + 197,
-                     L"虚以待位", row2NameY, false, 2.0f);
+            drawSeat(4 + i, cx + (i - 2.5f) * 73, cardTop + 191, 46, 3, 30, cardTop + 197,
+                     row2NameY, 2.0f);
 
-        // 致谢灰字：水平居中、底端对齐卡片底部
-        Text(L"每一份支持都是更新的动力，非常感谢！", cardX, cardTop + cardH - 30,
-             cardW, 20, fSmall.Get(), sub.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+        // 致谢灰字：水平居中、底端对齐卡片底部；纯文字可点，跳转到打赏页（不做按钮外观）
+        Text(L"每一份支持都是我更新的动力，非常感谢!", cardX, cardTop + cardH - 30,
+             cardW, 20, fSmall.Get(), hover == kDonateLink ? text.Get() : sub.Get(),
+             DWRITE_TEXT_ALIGNMENT_CENTER);
     } else if (mode == kDonate) {
         // 打赏页：版式照搬「实现原理」（宽 480 卡片 + 正文 + 分隔线），文案替换 + 二维码
         const float cardX = pad, cardW = float(W) - pad * 2;
@@ -5509,6 +5588,11 @@ void Panel::Paint()
         supporterBmpSize_ = 0;
         for (auto& c : crownBmp_) c.Reset();
         std::fill(std::begin(crownBmpWidth_), std::end(crownBmpWidth_), 0);
+        for (int i = 0; i < 9; ++i) {
+            donorBmp_[i].Reset();
+            donorBmpSize_[i] = 0;
+            donorBmpFile_[i].clear();
+        }
         Log(L"panel: EndDraw 失败 0x%08X，重建渲染目标", hr);
     }
     // HwndRenderTarget 是整块提交的，会把上面的 EDIT 子窗口一起盖掉（换页回来昵称框变空白、
@@ -5909,6 +5993,7 @@ void Panel::OnMouseMove(int px, int py)
                       (hit >= kCalPrev && hit <= kCalCancel) ||
                       hit == kCardAvatarBtn || hit == kGpuRealtime ||
                       hit == kOpenLog || hit == kCheckUpdate || hit == kDonateRankBtn || hit == kGitHubLink ||
+                      hit == kDonateLink ||
                       hit == kMuteNav || hit == kWatchNav ||
                       hit == kAddKeyword || hit == kWatchOnly || hit == kCountRefresh || hit == kListScroll ||
                       hit == kAvatarOpenDir || hit == kAvatarGrabAll || hit == kAvatarClear ||
@@ -6771,6 +6856,9 @@ void Panel::OnUp(int px, int py)
     case kDonateRankBtn:
         OpenDonateRank(hwnd);
         break;
+    case kDonateLink:
+        OpenDonate(hwnd);
+        break;
     case kCheckUpdate:
         if (checkUpdatePhase_ == 1)
             break; // 检查中防连点
@@ -7557,6 +7645,14 @@ LRESULT CALLBACK Panel::Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         self->updateProgress_ = int(wParam);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case Panel::kDonorsRefresh:
+        for (int i = 0; i < 9; ++i) {
+            self->donorBmp_[i].Reset();
+            self->donorBmpFile_[i].clear();
+            self->donorBmpSize_[i] = 0;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case Panel::kScanDone: {
         std::vector<std::wstring> names;
         {
@@ -8025,13 +8121,16 @@ void OpenDonateRank(HWND owner)
 {
     if (g_donateRank && g_donateRank->hwnd) {
         SetForegroundWindow(g_donateRank->hwnd);
+        wcn::donors::RequestRefresh(g_donateRank->hwnd);
         return;
     }
     g_donateRank = std::make_unique<Panel>();
     if (!g_donateRank->Create(kDonateRank, owner, StandaloneSettings(), nullptr, {}, {}, {})) {
         g_donateRank.reset();
         Log(L"panel: 创建打赏榜窗口失败");
+        return;
     }
+    wcn::donors::RequestRefresh(g_donateRank->hwnd);
 }
 
 void OpenPrinciple(HWND owner)
