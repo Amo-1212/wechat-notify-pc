@@ -22,6 +22,7 @@ add_executable(WeChatNotify WIN32
     src/traymenu.cpp
     src/a11y_panel.cpp
     src/update.cpp
+    src/donors.cpp
     res/app.rc
 )
 
