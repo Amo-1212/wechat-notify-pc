@@ -116,15 +116,11 @@ void FindExeAsset(const std::wstring& json, std::wstring& url, std::wstring& dig
     digest = fallbackDigest;
 }
 
-struct HttpResult {
-    bool ok = false;
-    std::string body;
-    std::wstring error;
-};
+} // namespace
 
 // 通用 GET：host + path（HTTPS），带超时与 User-Agent。onProgress 可选，按接收字节回调。
-HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agent, DWORD connectMs = 6000,
-                   DWORD readMs = 20000, ProgressFn onProgress = nullptr)
+HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agent, DWORD connectMs,
+                   DWORD readMs, ProgressFn onProgress)
 {
     HttpResult r;
     HINTERNET session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
@@ -198,6 +194,8 @@ HttpResult HttpGet(const wchar_t* host, const wchar_t* path, const wchar_t* agen
     WinHttpCloseHandle(session);
     return r;
 }
+
+namespace {
 
 // 从完整 URL 拆出 host / path（只处理 https）。
 bool SplitUrl(const std::wstring& url, std::wstring& host, std::wstring& path)
