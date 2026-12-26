@@ -1,5 +1,6 @@
 #include "card.h"
 
+#include "gpu_render.h"
 #include "log.h"
 #include "resource.h"
 #include "uia_reader.h"
@@ -163,7 +164,7 @@ struct DeskShot {
 // 抽成独立函数是为了能在外面用 __try/__except 兜底——本函数内所有可能越界的
 // 索引在调用前已钳制，但多屏/损坏快照仍可能触发 SEH 访问冲突；崩了也只返回 false，
 // 让上层跳过模糊背景，绝不把整个程序带崩。
-static bool BoxBlurBg(ID2D1DCRenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h, int r, float radius,
+static bool BoxBlurBg(ID2D1RenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h, int r, float radius,
                       const D2D1_RECT_F& card, ComPtr<ID2D1Bitmap>& out)
 {
     const int pad = std::min(2 * r, 260);
@@ -257,7 +258,7 @@ static bool BoxBlurBg(ID2D1DCRenderTarget* rt, const DeskShot& desk, int x, int 
 // 快照只在屏幕上没有卡片时截（见 ToastHost::Show），所以不会把卡片自己拍进去。
 // 截图范围比卡片四周各多一圈（pad）：方框模糊在边界只能重复采样边缘像素，
 // 不补这一圈，模糊值大时四周就会出现被拉长的色带。
-ComPtr<ID2D1Bitmap> CaptureBackdrop(ID2D1DCRenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h,
+ComPtr<ID2D1Bitmap> CaptureBackdrop(ID2D1RenderTarget* rt, const DeskShot& desk, int x, int y, int w, int h,
                                     int blurPx, const D2D1_RECT_F& card, float radius)
 {
     ComPtr<ID2D1Bitmap> out;
@@ -280,7 +281,7 @@ inline float ShadowBoost(int shadow)
 }
 
 // 卡片背景：投影 + 浅/深两套配色 + 描边。普通卡片和 Mac 风格共用，保证背景完全一致。
-void DrawCardBackground(ID2D1DCRenderTarget* rt, const D2D1_RECT_F& card, float radius, bool dark, float s,
+void DrawCardBackground(ID2D1RenderTarget* rt, const D2D1_RECT_F& card, float radius, bool dark, float s,
                         float bgAlpha, bool smooth = false, float shadowBoost = 1.0f)
 {
     ComPtr<ID2D1SolidColorBrush> brush;
@@ -395,17 +396,22 @@ bool AdaptiveInkDark(const std::vector<unsigned char>& desk, int deskX, int desk
 }
 
 struct Canvas {
+    // ---- CPU 路径（GDA + DCRenderTarget + UpdateLayeredWindow） ----
     HDC dc = nullptr;
     HBITMAP bmp = nullptr;
     HGDIOBJ old = nullptr;
     void* bits = nullptr;
-    int w = 0, h = 0;
     ComPtr<ID2D1DCRenderTarget> rt;
+    // ---- GPU 路径（D3D11 + D2D DeviceContext + DComp swap chain） ----
+    GpuRenderer::Surface gpu;
+    bool useGpu = false;
+    int w = 0, h = 0;
 
     ~Canvas() { Release(); }
 
     void Release()
     {
+        gpu.Reset();
         rt.Reset();
         if (dc && old)
             SelectObject(dc, old);
@@ -420,11 +426,25 @@ struct Canvas {
         w = h = 0;
     }
 
-    bool Ensure(ID2D1Factory* factory, int width, int height)
+    // hwnd 仅在 GPU 路径用到（DComp target 绑定窗口）。
+    bool Ensure(ID2D1Factory* factory, int width, int height, HWND hwnd)
     {
-        if (rt && w == width && h == height)
+        const bool wantGpu = GpuRenderer::Get().Available();
+        if ((rt || gpu.swap) && w == width && h == height && useGpu == wantGpu)
             return true;
         Release();
+        useGpu = wantGpu;
+        if (useGpu) {
+            // CreateSurface 成功必须记下 w/h，否则下一帧缓存判断恒 false，
+            // 每帧 Release 重建 swap chain + visual，opacity 归零 → 卡片永远透明。
+            if (GpuRenderer::Get().CreateSurface(hwnd, width, height, gpu)) {
+                w = width;
+                h = height;
+                return true;
+            }
+            return false;
+        }
+
         BITMAPINFO bi{};
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth = width;
@@ -460,10 +480,15 @@ struct Canvas {
         return true;
     }
 
-    // 预乘 alpha：整块像素按系数衰减即可整体淡入淡出。
+    ID2D1RenderTarget* RT()
+    {
+        return useGpu ? static_cast<ID2D1RenderTarget*>(GpuRenderer::Get().DC()) : static_cast<ID2D1RenderTarget*>(rt.Get());
+    }
+
+    // 预乘 alpha：整块像素按系数衰减即可整体淡入淡出（CPU 路径专用）。
     void Fade(float alpha)
     {
-        if (!bits || alpha >= 0.999f)
+        if (useGpu || !bits || alpha >= 0.999f)
             return;
         const float a = std::clamp(alpha, 0.0f, 1.0f);
         auto* p = static_cast<uint8_t*>(bits);
@@ -476,8 +501,15 @@ struct Canvas {
         }
     }
 
-    void Present(HWND hwnd, int x, int y)
+    void Present(HWND hwnd, int x, int y, float alpha)
     {
+        if (useGpu) {
+            // CPU 路径的 UpdateLayeredWindow 带 dst 会顺带移动窗口；GPU 路径的 swap->Present
+            // 只更新内容，必须自己 SetWindowPos 把卡片挪到目标位置。
+            SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOREDRAW);
+            GpuRenderer::Get().PresentSurface(gpu, alpha);
+            return;
+        }
         if (!dc || !bmp)
             return;
         HDC screen = GetDC(nullptr);
@@ -673,7 +705,7 @@ struct ToastHost::Painter {
     }
 
     // 连续曲率（squircle）圆角裁剪画图：和 Mac 卡片背景同一套曲率曲线，头像观感与卡片一致。
-    void DrawSmooth(ID2D1DCRenderTarget* rt, ID2D1Bitmap* bmp, const D2D1_RECT_F& r, float radius)
+    void DrawSmooth(ID2D1RenderTarget* rt, ID2D1Bitmap* bmp, const D2D1_RECT_F& r, float radius)
     {
         if (!bmp || !rt || !d2d)
             return;
@@ -758,6 +790,7 @@ bool ToastHost::Create(HINSTANCE instance)
     painter_ = std::make_unique<Painter>();
     if (!painter_->Init())
         return false;
+    GpuRenderer::Get().Init(); // 失败会自动回退 CPU 路径
     scale_ = float(GetDpi()) / 96.0f;
     ApplyTheme();
 
@@ -814,9 +847,52 @@ void ToastHost::ApplyTheme()
 void ToastHost::SetOptions(const CardOptions& options)
 {
     options_ = options;
+    // GPU 实时渲染开关：开 = GPU z-order 实时模糊（可截图），关 = CPU 静态快照。
+    // GPU/CPU 两条路径的窗口样式互斥（NOREDIRECTIONBITMAP vs LAYERED），切换时必须重建
+    // 已存在的卡片窗口。先在 GpuRenderer 上切禁用开关，再逐张重建。
+    GpuRenderer::Get().SetDisabled(!options_.gpuRealtime);
+    GpuRenderer::Get().SetRefreshInterval(DWORD(std::clamp(options_.renderIntervalMs, 20, 200)));
+    for (auto& item : items_)
+        RebuildForRenderPath(*item);
     ApplyTheme();
     scale_ = float(GetDpi()) / 96.0f;
     Relayout();
+}
+
+// 按当前渲染路径重建卡片窗口：GPU 路径用 NOREDIRECTIONBITMAP + DComp，
+// CPU 路径用 LAYERED + UpdateLayeredWindow；样式互斥，不能原地改。
+void ToastHost::RebuildForRenderPath(Item& item)
+{
+    if (!item.hwnd)
+        return;
+    const bool gpu = GpuRenderer::Get().Available();
+    const DWORD exStyle = gpu
+        ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
+        : (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    const DWORD cur = GetWindowLongPtrW(item.hwnd, GWL_EXSTYLE);
+    if ((cur & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) == (exStyle & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)))
+        return; // 目标路径没变，不动（SetOptions 每次配置变更都调，别浪费重建）
+
+    item.canvas.Release();
+    item.bgBlur.Reset();
+    item.blurTried = false;
+    SetWindowLongPtrW(item.hwnd, GWLP_USERDATA, 0);
+    DestroyWindow(item.hwnd);
+    item.hwnd = nullptr;
+
+    item.hwnd = CreateWindowExW(exStyle, kCardClass, L"", WS_POPUP, 0, 0,
+                                item.pageW, item.pageH, nullptr, nullptr, instance_, nullptr);
+    if (!item.hwnd)
+        return;
+    if (gpu)
+        ShowWindow(item.hwnd, SW_SHOWNOACTIVATE);
+    // z-order 合成只采其他进程窗口，卡片自身不进背景，无需 WDA 防自拍，恒定可截图。
+    SetWindowDisplayAffinity(item.hwnd, WDA_NONE);
+    SetWindowLongPtrW(item.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&item));
+    item.needPaint = true;
+    // CPU 路径的毛玻璃来自桌面快照，切过来时必须重新抓一张（旧快照可能是 GPU 路径下没抓的）
+    if (!gpu)
+        deskValid_ = false;
 }
 
 void ToastHost::SetAvatars(std::vector<std::pair<std::wstring, std::wstring>> table)
@@ -935,16 +1011,29 @@ void ToastHost::Show(Notice notice)
         return;
     item->icon = nullptr; // 图标按需从 exe 提取（见 Paint）
 
-    item->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kCardClass, L"", WS_POPUP, 0, 0,
+    // GPU 路径：DComp 交换链上屏，窗口用 NOREDIRECTIONBITMAP（无 GDI 重定向位图，零 CPU 拷贝）；
+    // CPU 路径：保持 WS_EX_LAYERED + UpdateLayeredWindow。
+    const bool gpu = GpuRenderer::Get().Available();
+    const DWORD exStyle = gpu
+        ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
+        : (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    item->hwnd = CreateWindowExW(exStyle, kCardClass, L"", WS_POPUP, 0, 0,
                                  item->pageW, item->pageH, nullptr, nullptr, instance_, nullptr);
     if (!item->hwnd)
         return;
+    // DComp target 必须绑定到已显示的窗口：CreateSurface(CreateTargetForHwnd) 在首次 Paint 里调用，
+    // 若那时窗口还没 ShowWindow，visual 不会渲染（bind 到不可见 HWND），之后 Show 也不刷新。
+    if (gpu)
+        ShowWindow(item->hwnd, SW_SHOWNOACTIVATE);
+    // z-order 模糊背景由其他进程的可见窗口按 z-order 合成，卡片自身不进背景，
+    // 因此无需 WDA_EXCLUDEFROMCAPTURE，恒定 WDA_NONE（实时模糊 + 可截图两全）。
+    SetWindowDisplayAffinity(item->hwnd, WDA_NONE);
     SetWindowLongPtrW(item->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(item.get()));
 
     // 「模糊」要的是卡片背后的真实桌面：屏幕上没有卡片时才截，截一次给这一批卡片共用。
     // 之前是在 Paint 里现截，那时前一张卡片已经在同一位置显示，拍到的就是它自己。
     // 「随背景」（theme==3）判断文字黑白也要这份快照：卡片半透明时桌面会透出来。
-    if ((options_.blur > 0 || options_.theme == 3) && !deskValid_) {
+    if (!gpu && (options_.blur > 0 || options_.theme == 3) && !deskValid_) {
         bool anyVisible = false;
         for (auto& it : items_)
             if (!it->dying)
@@ -1304,6 +1393,37 @@ void ToastHost::Tick()
     if (!painter_)
         return;
 
+    // GPU 后台自愈：捕获会话中断或设备丢失时会暂时回退 CPU。
+    // 每 5s 重探一次，成功则把已显示的卡片窗口从 CPU 的 LAYERED
+    // 重建回 GPU 的 NOREDIRECTIONBITMAP，毛玻璃恢复实时。
+    // 用户主动关掉「GPU 实时渲染」时跳过，避免违背开关意图。
+    bool gpuRecovered = false;
+    if (!GpuRenderer::Get().Available() && options_.gpuRealtime) {
+        const ULONGLONG now = GetTickCount64();
+        if (!lastGpuRetryMs_)
+            lastGpuRetryMs_ = now;
+        else if (now - lastGpuRetryMs_ >= kGpuRetryIntervalMs) {
+            lastGpuRetryMs_ = now;
+            if (GpuRenderer::Get().TryRecover()) {
+                Log(L"gpu: 后台自愈成功，重建卡片窗口回 GPU 路径");
+                gpuRecovered = true;
+            }
+        }
+    }
+    // 窗口样式须始终与当前渲染路径一致：GPU 异常降级/恢复都会翻转 ok_，
+    // 此时 LAYERED 与 NOREDIRECTIONBITMAP 互斥，必须重建窗口（样式没变则内部直接返回）。
+    for (auto& item : items_) {
+        RebuildForRenderPath(*item);
+        if (gpuRecovered)
+            item->needPaint = true;
+    }
+
+    // GPU 实时毛玻璃：仅在有卡片且开了模糊时抽 DDA 帧（桌面静止时 DDA 不吐帧，开销近 0）。
+    // 拿到新帧要强制重绘：否则卡片静止后 Paint 不再调用，模糊背景会冻结在最后一帧。
+    bool gpuFrameNew = false;
+    if (GpuRenderer::Get().Available() && options_.blur > 0 && !items_.empty())
+        gpuFrameNew = GpuRenderer::Get().RefreshFrame();
+
     static int themeCheck = 0;
     if (++themeCheck > 60) {
         themeCheck = 0;
@@ -1398,7 +1518,7 @@ void ToastHost::Tick()
             continue;
         }
 
-        if (moved || item.needPaint) {
+        if (moved || item.needPaint || (gpuFrameNew && item.canvas.useGpu)) {
             item.needPaint = false;
             Paint(item);
         }
@@ -1424,10 +1544,13 @@ void ToastHost::Paint(Item& item)
     Painter& p = *painter_;
     if (!p.EnsureFormats(scale_) || !p.d2d)
         return;
-    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH))
+    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH, item.hwnd))
         return;
 
-    ID2D1DCRenderTarget* rt = item.canvas.rt.Get();
+    // GPU 路径：DeviceContext 的 target 是这张卡的 swap chain back buffer。
+    if (item.canvas.useGpu && !GpuRenderer::Get().RebindBack(item.canvas.gpu))
+        return;
+    ID2D1RenderTarget* rt = item.canvas.RT();
     const float s = scale_;
     if (options_.style == 1) {
         PaintMac(item);
@@ -1449,15 +1572,20 @@ void ToastHost::Paint(Item& item)
 
     ComPtr<ID2D1SolidColorBrush> brush;
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush.GetAddressOf());
-    // 「模糊」：从桌面快照里裁卡片背后那块（快照在屏幕上没卡片时截，见 GrabDesktop）
-    // 必须等卡片滑到最终位置再截背景：滑入途中 item.y 还停在「最新一张」的位置，
-    // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
-    if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
-        item.blurTried = true;
-        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
-                                      int(std::lround(item.x)) - int(shadow),
-                                      int(std::lround(item.yTarget)) - int(shadow),
-                                      item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
+    if (options_.blur > 0) {
+        const float sigma = float(options_.blur) * s;
+        const int sx = int(std::lround(item.x)) - int(shadow);
+        const int sy = int(std::lround(item.y)) - int(shadow);
+        if (item.canvas.useGpu) {
+            // GPU 实时路径：每帧从 DDA 帧裁卡片背后那块做 GaussianBlur（背景跟着桌面动）。
+            GpuRenderer::Get().DrawBlurredBackdrop(sx, sy, item.pageW, item.pageH, sigma, radius, card);
+        } else if (!item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
+            // CPU 兜底：桌面快照一次性三趟方框模糊，必须等卡片滑到最终位置再截。
+            item.blurTried = true;
+            item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
+                                          sx, int(std::lround(item.yTarget)) - int(shadow),
+                                          item.pageW, item.pageH, int(std::lround(sigma)), card, radius);
+        }
     }
     if (item.bgBlur)
         rt->DrawBitmap(item.bgBlur.Get(), D2D1::RectF(0, 0, float(item.pageW), float(item.pageH)), 1.0f,
@@ -1665,7 +1793,7 @@ void ToastHost::Paint(Item& item)
         return;
     }
     item.canvas.Fade(item.alpha);
-    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow));
+    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow), item.alpha);
     if (!IsWindowVisible(item.hwnd))
         ShowWindow(item.hwnd, SW_SHOWNOACTIVATE);
 }
@@ -1675,10 +1803,12 @@ void ToastHost::PaintMac(Item& item)
     Painter& p = *painter_;
     if (!p.EnsureFormats(scale_) || !p.d2d)
         return;
-    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH))
+    if (!item.canvas.Ensure(p.d2d.Get(), item.pageW, item.pageH, item.hwnd))
         return;
 
-    ID2D1DCRenderTarget* rt = item.canvas.rt.Get();
+    if (item.canvas.useGpu && !GpuRenderer::Get().RebindBack(item.canvas.gpu))
+        return;
+    ID2D1RenderTarget* rt = item.canvas.RT();
     const float s = scale_;
     const float shadow = float(int(std::lround(kShadowMac * s)));
     const float cardW = float(item.cardW), cardH = float(item.cardH);
@@ -1695,14 +1825,18 @@ void ToastHost::PaintMac(Item& item)
     // 背景：和普通卡片共用一套投影 / 配色 / 描边，四角改连续曲率圆角。
     ComPtr<ID2D1SolidColorBrush> brush;
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush.GetAddressOf());
-    // 必须等卡片滑到最终位置再截背景：滑入途中 item.y 还停在「最新一张」的位置，
-    // 三张卡会在各自的头几帧都按同一个位置截背景，看起来就是三张完全一样的背景。
-    if (options_.blur > 0 && !item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
-        item.blurTried = true;
-        item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
-                                      int(std::lround(item.x)) - int(shadow),
-                                      int(std::lround(item.yTarget)) - int(shadow),
-                                      item.pageW, item.pageH, int(std::lround(float(options_.blur) * s)), card, radius);
+    if (options_.blur > 0) {
+        const float sigma = float(options_.blur) * s;
+        const int sx = int(std::lround(item.x)) - int(shadow);
+        const int sy = int(std::lround(item.y)) - int(shadow);
+        if (item.canvas.useGpu) {
+            GpuRenderer::Get().DrawBlurredBackdrop(sx, sy, item.pageW, item.pageH, sigma, radius, card);
+        } else if (!item.blurTried && std::fabs(item.y - item.yTarget) < 0.6f) {
+            item.blurTried = true;
+            item.bgBlur = CaptureBackdrop(rt, DeskShot{desk_.data(), deskX_, deskY_, deskW_, deskH_, desk_.size()},
+                                          sx, int(std::lround(item.yTarget)) - int(shadow),
+                                          item.pageW, item.pageH, int(std::lround(sigma)), card, radius);
+        }
     }
     if (item.bgBlur)
         rt->DrawBitmap(item.bgBlur.Get(), D2D1::RectF(0, 0, float(item.pageW), float(item.pageH)), 1.0f,
@@ -1937,7 +2071,7 @@ void ToastHost::PaintMac(Item& item)
         return;
     }
     item.canvas.Fade(item.alpha);
-    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow));
+    item.canvas.Present(item.hwnd, int(std::lround(item.x)) - int(shadow), int(std::lround(item.y)) - int(shadow), item.alpha);
     if (!IsWindowVisible(item.hwnd))
         ShowWindow(item.hwnd, SW_SHOWNOACTIVATE);
 }
