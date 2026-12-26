@@ -52,6 +52,8 @@ struct CardOptions {
     int customY = 0;
     bool pauseOnHover = true;
     bool avatarBtn = false; // 卡片悬停时显示「获取头像」按钮（规则页开关，默认关）
+    bool gpuRealtime = true;   // GPU 实时渲染开关（默认开）：开 = GPU z-order 实时模糊；关 = CPU 静态快照
+    int renderIntervalMs = 50; // 实时渲染间隔（毫秒，20–200）：GPU 路径重采样背景的间隔
     bool stackPaging = false; // 堆叠翻页：多张卡叠一摞，滚轮翻牌+弹簧吸附（试验功能，默认关）
     bool demoHold = false;    // 演示卡：不自动超时，留着慢慢翻
 };
@@ -110,6 +112,7 @@ private:
     bool StepStack(float dtMs); // 堆叠翻页物理：true = 还在动
     void Dismiss(Item& item);
     void DestroyItem(Item& item);
+    void RebuildForRenderPath(Item& item); // GPU/CPU 渲染模式切换：窗口样式互斥，须重建
     void Paint(Item& item);
     void PaintMac(Item& item);
     void Present(Item& item);
@@ -150,6 +153,11 @@ private:
     int deskX_ = 0, deskY_ = 0, deskW_ = 0, deskH_ = 0;
     bool deskValid_ = false;
     bool GrabDesktop();
+
+    // GPU 后台自愈：启动瞬间 DDA 探测偶发全黑会永久回退 CPU（initTried_ 守卫只试一次）。
+    // 每 5s 重试一次 DDA，成功则把已显示卡片重建回 GPU 路径；兼容模式下不重试。
+    ULONGLONG lastGpuRetryMs_ = 0;
+    static constexpr DWORD kGpuRetryIntervalMs = 5000;
 };
 
 } // namespace wcn
