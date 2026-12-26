@@ -16,4 +16,4 @@
 #define IDR_CROWN4_PNG 135
 
 // 版本号（与 res/app.rc 的 FILEVERSION 保持一致）：诊断报告读不到版本资源时兜底用。
-#define WCN_VERSION_WSTR L"2.7"
+#define WCN_VERSION_WSTR L"2.7.1"
