@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "updated": "2026-12-26",
+  "seats": [
+    { "name": "小鱼", "avatar": "fish.png" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" },
+    { "name": "", "avatar": "" }
+  ]
+}
