@@ -154,9 +154,11 @@ struct Config {
                                 // 开启后名单里的会话若消息内容命中 watch_keywords 仍弹卡
     bool flashGrab = false;     // 1 = 收到任务栏闪烁立即抢读（聊天窗开着时抢在微信清零未读之前），默认关
     bool cardAvatarBtn = false; // card_avatar_btn：通知卡片悬停时显示「获取头像」按钮（在「不再提醒」左边）
+    bool gpuRealtime = true;    // gpu_realtime：GPU 实时渲染（默认开）；关 = CPU 静态快照
     bool stackPaging = false;   // stack_paging：堆叠翻页（试验）；关 = 普通逐张排列
     bool pollEnabled = true;    // poll_enabled：1 = 定时读微信会话列表；0 = 只留闪烁秒读
     int pollSeconds = 2;        // poll_seconds：定时读取间隔（秒，1–60）
+    int renderIntervalMs = 50;  // render_interval_ms：实时渲染间隔（毫秒，20–200）
     std::vector<std::wstring> muteChats;  // 指定不显示通知的会话（按会话名匹配）
     std::vector<std::wstring> watchChats; // 超关注名单：会话名/发送者名整名相等才提醒（可破静音；破不了不显示名单），不是白名单
     std::vector<std::wstring> watchKeywords; // watch_keywords：消息内容关键词（摘要包含即提醒，配合 super_remind / mute_kw_notify）
@@ -347,9 +349,13 @@ Config LoadConfig()
     cfg.muteKwNotify = ReadInt(text, L"mute_kw_notify", 0) != 0;
     cfg.flashGrab = ReadInt(text, L"flash_grab", 0) != 0;
     cfg.cardAvatarBtn = ReadInt(text, L"card_avatar_btn", 0) != 0;
+    // 旧版 remote_compat=1 → GPU 实时渲染关；无旧键则默认开
+    const int gpuRt = ReadInt(text, L"gpu_realtime", -1);
+    cfg.gpuRealtime = gpuRt >= 0 ? (gpuRt != 0) : (ReadInt(text, L"remote_compat", 0) == 0);
     cfg.stackPaging = ReadInt(text, L"stack_paging", 0) != 0;
     cfg.pollEnabled = ReadInt(text, L"poll_enabled", 1) != 0;
     cfg.pollSeconds = std::clamp(ReadInt(text, L"poll_seconds", cfg.pollSeconds), 1, 60);
+    cfg.renderIntervalMs = std::clamp(ReadInt(text, L"render_interval_ms", cfg.renderIntervalMs), 20, 200);
     cfg.myNames = wcn::SplitChatNames(ReadStr(text, L"my_names"));
     cfg.muteChats = wcn::SplitChatNames(ReadStr(text, L"mute_chats"));
     cfg.watchChats = wcn::SplitChatNames(ReadStr(text, L"watch_chats"));
@@ -696,9 +702,11 @@ void SaveConfig(const Config& cfg)
     text = Upsert(text, L"mute_kw_notify", cfg.muteKwNotify ? L"1" : L"0");
     text = Upsert(text, L"flash_grab", cfg.flashGrab ? L"1" : L"0");
     text = Upsert(text, L"card_avatar_btn", cfg.cardAvatarBtn ? L"1" : L"0");
+    text = Upsert(text, L"gpu_realtime", cfg.gpuRealtime ? L"1" : L"0");
     text = Upsert(text, L"stack_paging", cfg.stackPaging ? L"1" : L"0");
     text = Upsert(text, L"poll_enabled", cfg.pollEnabled ? L"1" : L"0");
     text = Upsert(text, L"poll_seconds", std::to_wstring(cfg.pollSeconds));
+    text = Upsert(text, L"render_interval_ms", std::to_wstring(cfg.renderIntervalMs));
     text = Upsert(text, L"my_names", wcn::JoinChatNames(cfg.myNames));
     text = Upsert(text, L"mute_chats", wcn::JoinChatNames(cfg.muteChats));
     text = Upsert(text, L"watch_chats", wcn::JoinChatNames(cfg.watchChats));
@@ -1520,6 +1528,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         o.titleSep = cfg.sourceSep;
         o.clickOpen = cfg.clickOpen;
         o.avatarBtn = cfg.cardAvatarBtn;
+        o.gpuRealtime = cfg.gpuRealtime;
+        o.renderIntervalMs = cfg.renderIntervalMs;
         o.stackPaging = cfg.stackPaging;
         o.customPos = cfg.customPos;
         o.customX = cfg.customX;
@@ -1975,8 +1985,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         current.customHeight = cfg.customHeight;
         current.pollEnabled = cfg.pollEnabled;
         current.pollSeconds = cfg.pollSeconds;
+        current.renderIntervalMs = cfg.renderIntervalMs;
         current.flashGrab = cfg.flashGrab;
         current.cardAvatarBtn = cfg.cardAvatarBtn;
+        current.gpuRealtime = cfg.gpuRealtime;
         current.pauseOnHover = cfg.pauseOnHover;
         current.blockOfficial = cfg.blockOfficial;
         current.readyCard = cfg.readyCard;
@@ -2037,8 +2049,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 cfg.customHeight = v.customHeight;
                 cfg.pollEnabled = v.pollEnabled;
                 cfg.pollSeconds = v.pollSeconds;
+                cfg.renderIntervalMs = v.renderIntervalMs;
                 cfg.flashGrab = v.flashGrab;
                 cfg.cardAvatarBtn = v.cardAvatarBtn;
+                cfg.gpuRealtime = v.gpuRealtime;
                 cfg.pauseOnHover = v.pauseOnHover;
                 cfg.blockOfficial = v.blockOfficial;
                 cfg.readyCard = v.readyCard;
@@ -2476,7 +2490,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     {L"修复读不到会话…", kMenuA11yPatch, false, false},
                     {L"", 0, false, true},
                     {L"设置", kMenuSettings, false, false},
-                    {L"说明", kMenuPrinciple, false, false},
                     {L"打赏", kMenuDonate, false, false},
                     {L"关于", kMenuAbout, false, false},
                     {L"", 0, false, true},
@@ -2499,8 +2512,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     wcn::OpenDailyStats(tray.hwnd);
                 } else if (cmd == kMenuSettings) {
                     openSettings();
-                } else if (cmd == kMenuPrinciple) {
-                    wcn::OpenPrinciple(tray.hwnd);
                 } else if (cmd == kMenuDonate) {
                     wcn::OpenDonate(tray.hwnd);
                 } else if (cmd == kMenuAbout) {
