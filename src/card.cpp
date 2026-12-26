@@ -690,9 +690,13 @@ struct ToastHost::Painter {
     {
         if (!bmp || !rt)
             return;
+        ComPtr<ID2D1Factory> factory;
+        rt->GetFactory(factory.GetAddressOf());
         ComPtr<ID2D1RoundedRectangleGeometry> geo;
         ComPtr<ID2D1Layer> layer;
-        if (!d2d || FAILED(d2d->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, radius, radius), geo.GetAddressOf())) ||
+        // geometry 必须来自 rt 自己的工厂：GPU 路径的 DeviceContext 由 GpuRenderer 的工厂创建，
+        // 用 Painter::d2d 的跨工厂 geometry 会让 PushLayer/EndDraw 报 D2DERR_RECREATE_TARGET。
+        if (!factory || FAILED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(r, radius, radius), geo.GetAddressOf())) ||
             !geo || FAILED(rt->CreateLayer(layer.GetAddressOf())) || !layer) {
             rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             return;
@@ -1790,6 +1794,7 @@ void ToastHost::Paint(Item& item)
     const HRESULT hr = rt->EndDraw();
     if (FAILED(hr)) {
         Log(L"card: EndDraw 失败 0x%08X", unsigned(hr));
+        item.canvas.Release(); // 失效 target 不重建会一直空白，下一帧 Ensure 重新绑定 surface
         return;
     }
     item.canvas.Fade(item.alpha);
@@ -2068,6 +2073,7 @@ void ToastHost::PaintMac(Item& item)
     const HRESULT hr = rt->EndDraw();
     if (FAILED(hr)) {
         Log(L"card: Mac EndDraw 失败 0x%08X", unsigned(hr));
+        item.canvas.Release(); // 同上：失效 target 下一帧重建，避免静默空白
         return;
     }
     item.canvas.Fade(item.alpha);
